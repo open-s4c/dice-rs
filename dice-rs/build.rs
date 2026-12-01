@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
     process::Command,
 };
-use walkdir::WalkDir;
+use serde_json::Value;
 
 mod autogen;
 
@@ -48,31 +48,91 @@ fn build_roll_subscription_shim(header: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Obtain the exact artifacts of a CMake target in the selected build profile.
+/// The File API index references the current codemodel, which in turn references
+/// the target's JSON file. Do not glob object files or guess object file names.
+fn cmake_artifacts(
+    build_dir: &Path,
+    target_name: &str,
+    target_type: &str,
+) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+    let reply_dir = build_dir.join(".cmake/api/v1/reply");
+    let index = fs::read_dir(&reply_dir)?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("index-") && name.ends_with(".json"))
+        })
+        .max()
+        .ok_or("CMake File API reply index not found")?;
+
+    let read_json = |path: &Path| -> Result<Value, Box<dyn Error>> {
+        Ok(serde_json::from_reader(File::open(path)?)?)
+    };
+    let index = read_json(&index)?;
+    let model_file = index["reply"]["codemodel-v2"]["jsonFile"]
+        .as_str()
+        .ok_or("CMake File API codemodel v2 reply not found")?;
+    let model = read_json(&reply_dir.join(model_file))?;
+    let config = model["configurations"]
+        .as_array()
+        .and_then(|configs| {
+            configs.iter().find(|config| config["name"].as_str() == Some(cmake_profile()))
+        })
+        .ok_or_else(|| format!("CMake configuration {} not found", cmake_profile()))?;
+    let target = config["targets"]
+        .as_array()
+        .and_then(|targets| {
+            targets.iter().find(|target| target["name"].as_str() == Some(target_name))
+        })
+        .ok_or_else(|| format!("CMake target {target_name} not found"))?;
+    let target_file = target["jsonFile"].as_str().ok_or("CMake target JSON file not found")?;
+    let target = read_json(&reply_dir.join(target_file))?;
+    if target["type"].as_str() != Some(target_type) {
+        return Err(format!("Unexpected CMake target type for {target_name}: {}", target["type"]).into());
+    }
+    let artifacts = target["artifacts"]
+        .as_array()
+        .ok_or_else(|| format!("No CMake artifacts listed for {target_name}"))?;
+
+    artifacts.iter().map(|artifact| {
+        let path = artifact["path"].as_str().ok_or("Missing CMake artifact path")?;
+        let path = build_dir.join(path);
+        if !path.is_file() {
+            return Err(format!("CMake artifact not found: {}", path.display()).into());
+        }
+        Ok(path)
+    }).collect()
+}
+
 /// Build the configured Dice core without archiving legacy dispatch objects.
 fn build_dice() -> Result<PathBuf, Box<dyn Error>> {
     let manifest_dir = get_manifest_dir();
     let dice_src = manifest_dir.join("..").join("dice");
+    let out_dir = PathBuf::from(env::var("OUT_DIR")?);
+    let dice_out = out_dir.join("dice");
+    let build_root = dice_out.join("build");
+
+    // Request the codemodel before CMake configures. A dedicated native build
+    // directory keeps this query and its replies separate from the shim.
+    let query_dir = build_root.join(".cmake/api/v1/query");
+    fs::create_dir_all(&query_dir)?;
+    File::create(query_dir.join("codemodel-v2"))?;
+
     let mut cfg = config_cmake(&dice_src)?;
-    let build_root = cfg.build_target("dice-roll-runtime").build().join("build");
+    cfg.out_dir(&dice_out);
+    cfg.build_target("dice-roll-runtime").build();
     let header = build_root.join("dice-roll-runtime-dice").join("dice.h");
     if !header.is_file() {
         return Err(format!("Dice Roll header was not generated: {}", header.display()).into());
     }
-    // CMake supplies the exact current target objects. A recursive scan
-    // could include stale objects from deselected modules.
-    let object_list = build_root.join(format!(
-        "dice-roll-runtime-objects-{}.txt",
-        cmake_profile()
-    ));
-    let paths: Vec<PathBuf> = fs::read_to_string(object_list)?
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(PathBuf::from)
-        .collect();
+    let paths = cmake_artifacts(&build_root, "dice-roll-runtime", "OBJECT_LIBRARY")?;
     if paths.is_empty() {
         return Err("Dice Roll produced no runtime object files".into());
     }
-    let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     let lib_dir = out_dir.join("lib");
     fs::create_dir_all(&lib_dir)?;
     let archive = File::create(lib_dir.join("libdice.a"))?;
@@ -92,17 +152,19 @@ fn build_dice() -> Result<PathBuf, Box<dyn Error>> {
     }
     println!("cargo:rustc-link-search={}", lib_dir.display());
 
-    let tsano_root = cfg.build_target("tsano").build();
-    let tsano = WalkDir::new(tsano_root).into_iter()
-        .filter_map(Result::ok)
-        .find(|entry| {
-            let name = entry.file_name().to_string_lossy();
-            name == "libtsano.so" || name == "libtsano.dylib"
+    cfg.build_target("tsano").build();
+    let tsano = cmake_artifacts(&build_root, "tsano", "SHARED_LIBRARY")?
+        .into_iter()
+        .find(|path| {
+            matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("libtsano.so" | "libtsano.dylib")
+            )
         })
         .ok_or("Could not locate the built libtsano shared library")?;
     fs::copy(
-        tsano.path(),
-        out_dir.join("..").join("..").join("..").join(tsano.file_name()),
+        &tsano,
+        out_dir.join("..").join("..").join("..").join(tsano.file_name().ok_or("Missing tsano filename")?),
     )?;
     println!("cargo:rerun-if-changed={}", dice_src.display());
     Ok(header)

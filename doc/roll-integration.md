@@ -1,9 +1,9 @@
 # Dice Roll in dice-rs
 
 Dice Roll is the **only C runtime build**. The build script invokes the
-`dice-roll-runtime` CMake target, archives the exact object list exported by
-that target into `libdice.a`, then generates Rust bindings using the same
-generated header.
+`dice-roll-runtime` CMake target, reads its artifacts from CMake's File API
+(codemodel v2, parsed using `serde_json`), archives the exact objects into
+`libdice.a`, then generates Rust bindings using the same generated header.
 
 The built-in default `dice-rs/roll.dice` imports the standard Dice modules.
 Projects with external event modules provide their own configuration:
@@ -23,9 +23,10 @@ implementation is excluded; this keeps the Rust event types available.
 An empty selection builds the core alone.
 
 Changing module selection does not require cleaning the native build:
-CMake exports the current object list and dice-rs creates a fresh archive
-using only those paths. The logging shim shares the CMake configuration but
-uses a separate native build directory.
+dice-rs reads the current target's object paths from the File API and creates
+a fresh archive using only those paths. The same API locates the `tsano` shared
+library. The runtime and logging shim share CMake configuration but use
+separate build directories under `OUT_DIR/dice/build` and `OUT_DIR/shim/build`.
 
 The old legacy archive build path is removed. For `manual-link`, the caller
 must provide `DICE_ROLL_HEADER` pointing to an existing generated header.

@@ -40,35 +40,16 @@ jobs:
           archive=$(find "$CARGO_TARGET_DIR/release/build" -path '*/out/lib/libdice.a' -print)
           test -f "$archive"
           nm --defined-only "$archive" > /tmp/dice-symbols
-          grep -E ' [Tt] mmap
-        if: ${{ always() && github.event_name == 'repository_dispatch' }}
-        uses: ./dice
-        with:
-          status: ${{ job.status }}
-          title: 'dice-rs tests for Dice commit ${{ github.event.client_payload.commit }}'
-          summary: 'See workflow run [here](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})'
-          commit: ${{ github.event.client_payload.commit }}
-          check_id: ${{ github.event.client_payload.check_id }}
-          app_id: ${{ secrets.APP_ID }}
-          private_key: ${{ secrets.APP_PRIVATE_KEY }}
- /tmp/dice-symbols
+          grep -E ' [Tt] mmap$' /tmp/dice-symbols
           DICE_MODULES='' cargo build -p dice-rs --release --features dice-self
           nm --defined-only "$archive" > /tmp/dice-symbols
-          if grep -E ' [Tt] mmap
-        if: ${{ always() && github.event_name == 'repository_dispatch' }}
-        uses: ./dice
-        with:
-          status: ${{ job.status }}
-          title: 'dice-rs tests for Dice commit ${{ github.event.client_payload.commit }}'
-          summary: 'See workflow run [here](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})'
-          commit: ${{ github.event.client_payload.commit }}
-          check_id: ${{ github.event.client_payload.check_id }}
-          app_id: ${{ secrets.APP_ID }}
-          private_key: ${{ secrets.APP_PRIVATE_KEY }}
- /tmp/dice-symbols; then
+          if grep -E ' [Tt] mmap$' /tmp/dice-symbols; then
             echo "Deselected mman module is still in the archive"
             exit 1
           fi
+          DICE_MODULES='mman' cargo build -p dice-rs --release --features dice-self
+          nm --defined-only "$archive" > /tmp/dice-symbols
+          grep -E ' [Tt] mmap$' /tmp/dice-symbols
       - name: Publish results to Dice
         if: ${{ always() && github.event_name == 'repository_dispatch' }}
         uses: ./dice
