@@ -1,8 +1,9 @@
 # Dice Roll in dice-rs
 
 Dice Roll is the **only C runtime build**. The build script invokes the
-`dice-roll-runtime` CMake target, archives only its objects into
-`libdice.a`, then generates Rust bindings using the same generated header.
+`dice-roll-runtime` CMake target, archives the exact object list exported by
+that target into `libdice.a`, then generates Rust bindings using the same
+generated header.
 
 The built-in default `dice-rs/roll.dice` imports the standard Dice modules.
 Projects with external event modules provide their own configuration:
@@ -10,10 +11,21 @@ Projects with external event modules provide their own configuration:
 ```sh
 export DICE_ROLL_CONFIG=/absolute/path/to/dice-extension/roll/craps.dice
 export DICE_ROLL_IMPORT_PATHS=dice=/absolute/path/to/dice-extension/roll
-export DICE_EXTENSION_DIRS=/absolute/path/to/dice-extension
+export DICE_MODULE_DIRS=/absolute/path/to/dice-extension
 export DICE_MODULES='fcntl;ioctl;poll;epoll;socket;stdio;unistd'
 cargo build -p dice-rs --features 'dice dice-self dice-pthread_create dice-malloc'
 ```
+
+Cargo module features and the semicolon-separated `DICE_MODULES` list
+select the implementations to compile. Duplicate module names are normalized
+and removed. A module declaration can remain in the manifest even when its
+implementation is excluded; this keeps the Rust event types available.
+An empty selection builds the core alone.
+
+Changing module selection does not require cleaning the native build:
+CMake exports the current object list and dice-rs creates a fresh archive
+using only those paths. The logging shim shares the CMake configuration but
+uses a separate native build directory.
 
 The old legacy archive build path is removed. For `manual-link`, the caller
 must provide `DICE_ROLL_HEADER` pointing to an existing generated header.

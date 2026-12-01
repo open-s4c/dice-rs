@@ -355,19 +355,19 @@ pub mod raw {{
     )
 }
 
-/// Parse DICE_EXTENSION_DIRS.
+/// Parse DICE_MODULE_DIRS.
 ///
 /// Dice defines this as a CMake list, so multiple directories are separated
 /// using ';':
 ///
-///     DICE_EXTENSION_DIRS=/path/to/ext1;/path/to/ext2
+///     DICE_MODULE_DIRS=/path/to/ext1;/path/to/ext2
 ///
 /// We deliberately use CMake-list semantics here rather than
 /// `std::env::split_paths`, because the exact same value is also passed to
 /// Dice's CMake configuration.
 fn extension_dirs() -> Vec<PathBuf> {
     let Some(value) =
-        env::var_os("DICE_EXTENSION_DIRS")
+        env::var_os("DICE_MODULE_DIRS")
     else {
         return Vec::new();
     };
@@ -510,7 +510,7 @@ pub fn generate(roll_header: Option<&Path>) {
     for extension_dir in extension_dirs() {
         if !extension_dir.exists() {
             panic!(
-                "DICE_EXTENSION_DIRS contains a directory that does not exist: {}",
+                "DICE_MODULE_DIRS contains a directory that does not exist: {}",
                 extension_dir.display(),
             );
         }
@@ -612,7 +612,7 @@ pub fn generate(roll_header: Option<&Path>) {
 
     // Re-run whenever the extension configuration changes.
     println!(
-        "cargo:rerun-if-env-changed=DICE_EXTENSION_DIRS"
+        "cargo:rerun-if-env-changed=DICE_MODULE_DIRS"
     );
 
     // Re-run whenever event headers change.
