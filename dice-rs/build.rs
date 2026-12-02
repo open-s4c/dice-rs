@@ -108,7 +108,30 @@ fn cmake_artifacts(
     }).collect()
 }
 
-/// Build the configured Dice core without archiving legacy dispatch objects.
+/// Select module implementations independently of the Roll configuration.
+fn selected_modules() -> Vec<String> {
+    let mut modules = Vec::new();
+    for module in [
+        "cxa", "malloc", "memcpy", "mman", "pthread_cond", "pthread_create",
+        "pthread_mutex", "pthread_rwlock", "self", "sem", "stacktrace", "tsan",
+    ] {
+        if env::var_os(format!("CARGO_FEATURE_DICE_{}", module.to_uppercase())).is_some() {
+            modules.push(module.to_owned());
+        }
+    }
+    println!("cargo:rerun-if-env-changed=DICE_MODULES");
+    for module in env::var("DICE_MODULES").unwrap_or_default().split(';') {
+        let module = module.trim().replace('-', "_");
+        let module = module.strip_prefix("dice_").unwrap_or(&module);
+        if !module.is_empty() && !modules.iter().any(|m| m == module) {
+            modules.push(module.to_owned());
+        }
+    }
+    modules
+
+}
+
+/// Build the configured Dice core and selected module targets.
 fn build_dice() -> Result<PathBuf, Box<dyn Error>> {
     let manifest_dir = get_manifest_dir();
     let dice_src = manifest_dir.join("..").join("dice");
@@ -124,12 +147,25 @@ fn build_dice() -> Result<PathBuf, Box<dyn Error>> {
 
     let mut cfg = config_cmake(&dice_src)?;
     cfg.out_dir(&dice_out);
-    cfg.build_target("dice-roll-runtime").build();
-    let header = build_root.join("dice-roll-runtime-dice").join("dice.h");
+    let mut targets = vec!["dice-roll-core".to_owned()];
+    targets.extend(selected_modules().into_iter().map(|module| format!("dice-roll-{module}")));
+
+    // Configure the project once. The selected modules are build targets,
+    // not part of the CMake cache or the generated Roll configuration.
+    cfg.build_target(&targets[0]).build();
+    cfg.always_configure(false);
+    for target in &targets[1..] {
+        cfg.build_target(target).build();
+    }
+
+    let header = build_root.join("dice-roll-core-dice").join("dice.h");
     if !header.is_file() {
         return Err(format!("Dice Roll header was not generated: {}", header.display()).into());
     }
-    let paths = cmake_artifacts(&build_root, "dice-roll-runtime", "OBJECT_LIBRARY")?;
+    let mut paths = Vec::new();
+    for target in &targets {
+        paths.extend(cmake_artifacts(&build_root, target, "OBJECT_LIBRARY")?);
+    }
     if paths.is_empty() {
         return Err("Dice Roll produced no runtime object files".into());
     }
@@ -250,24 +286,6 @@ fn config_cmake(path: &Path) -> Result<cmake::Config, Box<dyn Error>> {
         .filter(|dir| !dir.is_empty())
         .for_each(|dir| println!("cargo:rerun-if-changed={}", dir));
 
-    let mut modules = Vec::new();
-    for module in [
-        "cxa", "malloc", "memcpy", "mman", "pthread_cond", "pthread_create",
-        "pthread_mutex", "pthread_rwlock", "self", "sem", "stacktrace", "tsan",
-    ] {
-        if env::var_os(format!("CARGO_FEATURE_DICE_{}", module.to_uppercase())).is_some() {
-            modules.push(module.to_owned());
-        }
-    }
-    println!("cargo:rerun-if-env-changed=DICE_MODULES");
-    for module in env::var("DICE_MODULES").unwrap_or_default().split(';') {
-        let module = module.trim().replace('-', "_");
-        let module = module.strip_prefix("dice_").unwrap_or(&module);
-        if !module.is_empty() && !modules.iter().any(|m| m == module) {
-            modules.push(module.to_owned());
-        }
-    }
-    cfg.define("DICE_ROLL_MODULES", modules.join(";"));
 
     // CMake tracks Roll's import graph during its own incremental build.
     // Cargo must also rerun the build script when an import root changes.

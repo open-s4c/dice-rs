@@ -39,15 +39,25 @@ jobs:
           DICE_MODULES='mman;self;dice-mman' cargo build -p dice-rs --release --features dice-self
           archive=$(find "$CARGO_TARGET_DIR/release/build" -path '*/out/lib/libdice.a' -print)
           test -f "$archive"
+          native_build="$(dirname "$(dirname "$archive")")/dice/build"
+          core_object=$(find "$native_build/CMakeFiles/dice-roll-core.dir" -name pubsub.c.o -print)
+          test -f "$core_object"
+          core_timestamp=$(stat -c '%y' "$core_object")
+          if find "$native_build/CMakeFiles/dice-roll-malloc.dir" -name '*.o' -print | grep -q .; then
+            echo "Unselected malloc target was compiled"
+            exit 1
+          fi
           nm --defined-only "$archive" > /tmp/dice-symbols
           grep -E ' [Tt] mmap$' /tmp/dice-symbols
           DICE_MODULES='' cargo build -p dice-rs --release --features dice-self
+          test "$(stat -c '%y' "$core_object")" = "$core_timestamp"
           nm --defined-only "$archive" > /tmp/dice-symbols
           if grep -E ' [Tt] mmap$' /tmp/dice-symbols; then
             echo "Deselected mman module is still in the archive"
             exit 1
           fi
           DICE_MODULES='mman' cargo build -p dice-rs --release --features dice-self
+          test "$(stat -c '%y' "$core_object")" = "$core_timestamp"
           nm --defined-only "$archive" > /tmp/dice-symbols
           grep -E ' [Tt] mmap$' /tmp/dice-symbols
       - name: Publish results to Dice
