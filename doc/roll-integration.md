@@ -22,7 +22,10 @@ and removed. A module declaration can remain in the manifest even when its
 implementation is excluded; this keeps the Rust event types available.
 An empty selection builds the core alone. Module selection is handled in
 Rust through build targets, not through a CMake cache variable. All rolled
-module targets share the core's generated header.
+module targets share the core's generated header. External modules register
+with Dice's `dice_add_interpose_module()` in the directories provided by
+`DICE_MODULE_DIRS`; no target discovery or extra module-selection cache
+variable is needed.
 
 Changing module selection does not require cleaning the native build:
 dice-rs reads the selected targets' object paths from the File API and creates
