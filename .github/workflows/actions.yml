@@ -32,6 +32,25 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Build
         run: cargo test
+      - name: Test additional Roll imports
+        if: ${{ github.event_name != 'repository_dispatch' }}
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/dice-import-selection"
+          export DICE_ROLL_CONFIG="$RUNNER_TEMP/dice-base.dice"
+          printf '(import (dice self))\n' > "$DICE_ROLL_CONFIG"
+          export DICE_ROLL_IMPORTS='mman'
+          DICE_MODULES='mman' cargo build -p dice-rs --release --features dice-self
+          header=$(find "$CARGO_TARGET_DIR/release/build" -path '*/out/dice/build/dice-roll-core-dice/dice.h' -print)
+          test -f "$header"
+          grep -E '^#define SLOT_DICE_MMAN ' "$header"
+          unset DICE_ROLL_IMPORTS
+          DICE_MODULES='' cargo build -p dice-rs --release --features dice-self
+          if grep -E '^#define SLOT_DICE_MMAN ' "$header"; then
+            echo "Removed Roll import is still present"
+            exit 1
+          fi
+          DICE_ROLL_IMPORTS='dice/mman' DICE_MODULES='mman' cargo build -p dice-rs --release --features dice-self
+          grep -E '^#define SLOT_DICE_MMAN ' "$header"
       - name: Test incremental module selection
         if: ${{ github.event_name != 'repository_dispatch' }}
         run: |

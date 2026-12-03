@@ -259,6 +259,7 @@ fn config_cmake(path: &Path) -> Result<cmake::Config, Box<dyn Error>> {
         ("DICE_MEMSET", "DICE_MEMSET"),
         ("DICE_MODULE_DIRS", "DICE_MODULE_DIRS"),
         ("DICE_ROLL_CONFIG", "DICE_ROLL_CONFIG"),
+        ("DICE_ROLL_IMPORTS", "DICE_ROLL_IMPORTS"),
         ("DICE_ROLL_IMPORT_PATHS", "DICE_ROLL_IMPORT_PATHS"),
     ];
 
@@ -273,7 +274,7 @@ fn config_cmake(path: &Path) -> Result<cmake::Config, Box<dyn Error>> {
             cfg.define(cmake_var, config);
         } else if let Ok(value) = env::var(env_var) {
             cfg.define(cmake_var, value);
-        } else if matches!(env_var, "DICE_MODULE_DIRS" | "DICE_ROLL_IMPORT_PATHS") {
+        } else if matches!(env_var, "DICE_MODULE_DIRS" | "DICE_ROLL_IMPORT_PATHS" | "DICE_ROLL_IMPORTS") {
             // Clear previous CMake cache values when an override is removed.
             cfg.define(cmake_var, "");
         }

@@ -11,13 +11,19 @@ Projects with external event modules provide their own configuration:
 ```sh
 export DICE_ROLL_CONFIG=/absolute/path/to/dice-extension/roll/craps.dice
 export DICE_ROLL_IMPORT_PATHS=dice=/absolute/path/to/dice-extension/roll
+export DICE_ROLL_IMPORTS='malloc;pthread_create'
 export DICE_MODULE_DIRS=/absolute/path/to/dice-extension
 export DICE_MODULES='fcntl;ioctl;poll;epoll;socket;stdio;unistd'
 cargo build -p dice-rs --features 'dice dice-self dice-pthread_create dice-malloc'
 ```
 
-Cargo module features and the semicolon-separated `DICE_MODULES` list
-select the implementations to compile. Duplicate module names are normalized
+`DICE_ROLL_IMPORTS` appends semicolon-separated library imports to the base
+configuration. Bare names use the Dice namespace (`malloc` means
+`dice/malloc`). Set it independently of the object targets you build; Cargo
+module features and the semicolon-separated `DICE_MODULES` list
+select the implementations to compile. A compiled implementation must have
+its declaration in the base configuration or the additional imports. Removing
+`DICE_ROLL_IMPORTS` clears the cached value and regenerates the configuration. Duplicate module names are normalized
 and removed. A module declaration can remain in the manifest even when its
 implementation is excluded; this keeps the Rust event types available.
 An empty selection builds the core alone. Module selection is handled in
