@@ -1,0 +1,5 @@
+(import (dice self))
+(events EVENT_RS_TEST)
+(module test-observer
+  (after (dice self))
+  (subscribes (CHAIN_CAPTURE_EVENT EVENT_RS_TEST)))

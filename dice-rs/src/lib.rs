@@ -22,6 +22,13 @@ pub mod events {
     include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
 
+// The generated file selects the binding policy for all downstream crates,
+// including macros expanded outside dice-rs.
+include!(concat!(env!("OUT_DIR"), "/roll_subscriptions.rs"));
+
+#[doc(hidden)]
+pub use dice_derive::dice_route_tokens;
+
 // TODO: consider using newtype pattern for ChainId, TypeId and DiceThreadId
 
 /// Identifier of a dice callback chain.
@@ -44,12 +51,12 @@ pub type DiceThreadId = u64;
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Chain {
-    InterceptEvent = 1,
-    InterceptBefore = 2,
-    InterceptAfter = 3,
-    CaptureEvent = 4,
-    CaptureBefore = 5,
-    CaptureAfter = 6,
+    InterceptEvent = events::raw::CHAIN_INTERCEPT_EVENT,
+    InterceptBefore = events::raw::CHAIN_INTERCEPT_BEFORE,
+    InterceptAfter = events::raw::CHAIN_INTERCEPT_AFTER,
+    CaptureEvent = events::raw::CHAIN_CAPTURE_EVENT,
+    CaptureBefore = events::raw::CHAIN_CAPTURE_BEFORE,
+    CaptureAfter = events::raw::CHAIN_CAPTURE_AFTER,
 }
 
 /// Result codes returned from dice callbacks.
@@ -60,8 +67,7 @@ pub enum Chain {
 pub enum DiceResult {
     Ok = 0,
     StopChain = 1,
-    DropEvent = 2,
-    HandlerOff = 3,
+    HandlerOff = 2,
     Invalid = -1,
     Error = -2,
 }
@@ -565,70 +571,68 @@ pub mod thread {
 #[macro_export]
 macro_rules! subscribe_scoped {
     ($chain:expr, $prio:expr, |$e:ident: Option<&mut $t:ty>, $m:ident| $body:block) => {{
-        // GUARD: This type annotation enforces compile-time safety:
-        // - Prevents variable capture: fn pointers cannot capture locals, preventing use-after-free
-        // - Enforces correct types/lifetimes: body must use exact types, preventing lifetime extension
-        // The guard is never executed - it only triggers compile-time type checking.
-        let _guard: fn(Option<&mut $t>, &mut $crate::Metadata) -> $crate::DiceResult =
-            |mut $e: Option<&mut $t>, $m: &mut $crate::Metadata| $body;
-
-        // Priorities 1-4 are reserved for dice internals
         assert!($prio > 4, "Priority must be greater than 4 (1-4 are reserved for dice internals)");
-
-        extern "C" fn __trampoline(
-            chain: $crate::Chain,
-            _ty: $crate::TypeId,
-            event: *mut core::ffi::c_void,
-            md: *mut $crate::Metadata,
-        ) -> $crate::DiceResult {
-            /* SAFETY: DiceEvent::from_raw preconditions (from trait definition):
-             * - ptr valid/aligned or null with fallback: dice guarantees valid event ptr or null
-             * - data valid for lifetime: dice guarantees event valid for callback duration
-             * - no mutable refs exist: dice provides immutable event data to callbacks
-             * - no concurrent writes: callback executes synchronously, dice doesn't modify during
-             */
-            let maybe_ev_ref = unsafe { <$t as $crate::DiceEvent>::from_raw(event as *mut ()) };
-
-            let __chain = chain;
-
-            let mut $e: Option<&mut $t> = maybe_ev_ref;
-            /* SAFETY: creating &mut Metadata from raw pointer:
-             * - not dangling: dice guarantees md valid for callback duration
-             * - aligned: dice provides properly aligned Metadata pointer
-             * - no data race: callback executes on single thread
-             * - no aliasing: Metadata unique per callback (see Metadata invariants)
-             * - initialized: dice initializes Metadata before invoking callback
-             */
-            let Some($m) = (unsafe { md.as_mut() }) else {
-                return $crate::DiceResult::Invalid;
-            };
-
-            $body
-        }
-
-        /* SAFETY: raw::ps_subscribe preconditions (from raw.rs):
-         * - chain must be valid Chain: $chain is type-checked as Chain enum by Rust
-         * - ty must be valid event type ID: comes from DiceEvent::ID trait implementation
-         * - cb must not unwind: __trampoline is extern "C" and does not panic
-         * - prio > 4: enforced by assert above
-         */
+        $crate::__dice_trampoline!(__trampoline, |$e: Option<&mut $t>, $m| $body);
         unsafe {
-            $crate::raw::ps_subscribe(
-                $chain,
-                <$t as $crate::DiceEvent>::ID,
-                Some(__trampoline),
-                $prio,
+            $crate::raw::dice_rs_subscribe(
+                $chain, <$t as $crate::DiceEvent>::ID, Some(__trampoline), $prio,
             )
         }
     }};
 }
 
+/// Define the typed ABI trampoline shared by linked and dynamic subscribers.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __dice_trampoline {
+    ($name:ident, |$e:ident: Option<&mut $t:ty>, $m:ident| $body:block) => {
+        // A noncapturing function pointer checks the callback's lifetimes.
+        const _: fn(Option<&mut $t>, &mut $crate::Metadata) -> $crate::DiceResult =
+            |mut $e: Option<&mut $t>, $m: &mut $crate::Metadata| $body;
+
+        #[inline]
+        unsafe extern "C" fn $name(
+            chain: $crate::Chain,
+            _ty: $crate::TypeId,
+            event: *mut core::ffi::c_void,
+            md: *mut $crate::Metadata,
+        ) -> $crate::DiceResult {
+            let __chain = chain;
+            let mut $e = unsafe { <$t as $crate::DiceEvent>::from_raw(event.cast()) };
+            let Some($m) = (unsafe { md.as_mut() }) else {
+                return $crate::DiceResult::Invalid;
+            };
+            $body
+        }
+    };
+}
+
 /// Create a callback and subscribe it to dice.
 /// this is a convenience macro over `subscribe_scoped` which allows usage in global scope
 /// and subscribes at startup of the program using a startup constructors.
-/// `Once` ensures this only happens once, even in multithreaded applications.
+/// `Once` ensures numeric-priority registration happens only once.
+///
+/// Use `slot NAME` instead of a numeric priority for an exact declared Roll
+/// route. DICE_RS_BINDING selects static or dynamic binding for named slots.
+/// A static handler evaluates its activation condition at invocation; a
+/// dynamic subscriber evaluates it at registration.
 #[macro_export]
 macro_rules! subscribe {
+    // Declared Roll slots: binding selected by dice-rs/build.rs. The
+    // normalizer accepts paths even through forwarded expr/ty fragments.
+    ($chain:expr, slot $slot:ident, $cond:expr, |$e:ident: Option<&mut $t:ty>, $m:ident| $body:block) => {
+        const _: () = {
+            $crate::__dice_trampoline!(__trampoline, |$e: Option<&mut $t>, $m| $body);
+            $crate::dice_route_tokens!(
+                ($crate::__dice_declared_route) ($chain) ($slot) ($t) ($cond) (__trampoline)
+            );
+        };
+    };
+    ($chain:expr, slot $slot:ident, |$e:ident: Option<&mut $t:ty>, $m:ident| $body:block) => {
+        $crate::subscribe!($chain, slot $slot, true, |$e: Option<&mut $t>, $m| $body);
+    };
+
+    // A numeric expression retains the dynamic API, including extension slots.
     ($chain:expr, $slot:expr, $cond:expr, |$e:ident: Option<&mut $t:ty>, $m:ident| $body:block) => {
         const _: () = {
             #[allow(non_snake_case)]
