@@ -26,6 +26,9 @@ san-undefined = []
 
 manual-link = []
 
+# Integration fixture with its own configured Roll routes.
+roll-subscription-test = ["dice-self"]
+
 # Dice modules
 dice = []
 dice-box = ["dice"]

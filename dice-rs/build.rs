@@ -10,6 +10,7 @@ use std::{
 use serde_json::Value;
 
 mod autogen;
+mod roll_subscriptions;
 
 fn main() -> Result<(), Box<dyn Error>> {
     // C compilation and Rust bindgen must consume the same Roll header.
@@ -25,6 +26,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err(format!("Dice Roll header not found: {}", header.display()).into());
     }
     autogen::generate(Some(&header));
+    roll_subscriptions::generate(&header)?;
     build_roll_subscription_shim(&header)?;
     build_dice_plugin("shim")?;
     Ok(())
