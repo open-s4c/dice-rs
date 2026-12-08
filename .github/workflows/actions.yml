@@ -37,8 +37,17 @@ jobs:
         if: ${{ github.event_name != 'repository_dispatch' }}
         run: |
           export DICE_ROLL_CONFIG="$PWD/dice-rs/tests/roll_subscriptions.dice"
-          for binding in dynamic static; do
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/dice-subscription-binding"
+          for binding in dynamic static dynamic; do
             DICE_RS_BINDING="$binding" cargo test -p dice-rs --features roll-subscription-test --test roll_subscriptions
+            # A change in the binding policy must not change the route mapping.
+            find "$CARGO_TARGET_DIR/debug/build" -path '*/out/roll_subscriptions.rs' -exec sha256sum {} + \
+              | awk '{print $1}' | sort -u > "$RUNNER_TEMP/roll-route-hashes"
+            test "$(wc -l < "$RUNNER_TEMP/roll-route-hashes")" -eq 1
+            if [ ! -f "$RUNNER_TEMP/roll-route-hash" ]; then
+              cp "$RUNNER_TEMP/roll-route-hashes" "$RUNNER_TEMP/roll-route-hash"
+            fi
+            cmp "$RUNNER_TEMP/roll-route-hash" "$RUNNER_TEMP/roll-route-hashes"
           done
       - name: Test additional Roll imports
         if: ${{ github.event_name != 'repository_dispatch' }}

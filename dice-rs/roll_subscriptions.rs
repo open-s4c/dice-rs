@@ -9,17 +9,8 @@ use std::{
 use regex::Regex;
 
 pub fn generate(header: &Path) -> Result<(), Box<dyn Error>> {
-    println!("cargo:rerun-if-env-changed=DICE_RS_BINDING");
     println!("cargo:rerun-if-changed=roll_subscriptions.rs");
     println!("cargo:rerun-if-changed=autogen.rs");
-    let binding = match env::var("DICE_RS_BINDING") {
-        Ok(value) => value,
-        Err(env::VarError::NotPresent) => "dynamic".into(),
-        Err(err) => return Err(err.into()),
-    };
-    if !matches!(binding.as_str(), "static" | "dynamic") {
-        return Err(format!("invalid DICE_RS_BINDING={binding:?}; expected static or dynamic").into());
-    }
 
     let out = std::path::PathBuf::from(env::var("OUT_DIR")?);
     let source = fs::read_to_string(header)?;
@@ -72,27 +63,14 @@ pub fn generate(header: &Path) -> Result<(), Box<dyn Error>> {
                     continue;
                 }
                 writeln!(generated, "    ({slot_name}, {chain_name}, {event_name}, $chain:expr, $event:ty, $condition:expr, $handler:ident) => {{")?;
-                writeln!(generated, "        const _: () = {{ assert!(($chain as $crate::ChainId) == {chain}); assert!(<$event as $crate::DiceEvent>::ID == {event}); }};")?;
-                if binding == "static" {
-                    writeln!(generated, "        #[unsafe(export_name = \"dice_slot_{chain}_{event}_{slot}\")]")?;
-                    generated.push_str(r#"        pub unsafe extern "C" fn __dice_linked(
-            chain: $crate::Chain, ty: $crate::TypeId,
-            event: *mut core::ffi::c_void, md: *mut $crate::Metadata,
-        ) -> $crate::DiceResult {
-            if !($condition) { return $crate::DiceResult::Ok; }
-            unsafe { $handler(chain, ty, event, md) }
-        }
-"#);
-                    if constants.get("DICE_CALLBACKS") == Some(&1) {
-                        writeln!(generated, "        #[unsafe(export_name = \"dice_bound_{chain}_{event}_{slot}\")]")?;
-                        generated.push_str("        pub extern \"C\" fn __dice_bound() -> bool { true }\n");
-                    }
+                // The generated macro is only a lookup table. Binding
+                // implementations are ordinary macros in src/subscription.rs.
+                let bound = if constants.get("DICE_CALLBACKS") == Some(&1) {
+                    format!("\"dice_bound_{chain}_{event}_{slot}\"")
                 } else {
-                    generated.push_str("        #[::ctor::ctor]\n        fn __dice_register() {\n");
-                    generated.push_str("            if !($condition) { return; }\n");
-                    writeln!(generated, "            let result = unsafe {{ $crate::raw::dice_rs_subscribe($chain, <$event as $crate::DiceEvent>::ID, Some($handler), {slot}) }};")?;
-                    generated.push_str("            assert_eq!(result, 0, \"Dice declared subscription failed\");\n        }\n");
-                }
+                    String::new()
+                };
+                writeln!(generated, "        $crate::__dice_bind!({slot}, {chain}, {event}, \"dice_slot_{chain}_{event}_{slot}\", [{bound}], $chain, $event, $condition, $handler);")?;
                 generated.push_str("    };\n");
             }
         }

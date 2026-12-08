@@ -13,6 +13,8 @@ mod autogen;
 mod roll_subscriptions;
 
 fn main() -> Result<(), Box<dyn Error>> {
+    configure_binding()?;
+
     // C compilation and Rust bindgen must consume the same Roll header.
     println!("cargo:rerun-if-env-changed=DICE_ROLL_HEADER");
     let header = if env::var_os("CARGO_FEATURE_MANUAL_LINK").is_some() {
@@ -29,6 +31,23 @@ fn main() -> Result<(), Box<dyn Error>> {
     roll_subscriptions::generate(&header)?;
     build_roll_subscription_shim(&header)?;
     build_dice_plugin("shim")?;
+    Ok(())
+}
+
+/// Select the exported macro definition when compiling dice-rs, not when
+/// expanding it in a downstream crate.
+fn configure_binding() -> Result<(), Box<dyn Error>> {
+    println!("cargo:rerun-if-env-changed=DICE_RS_BINDING");
+    println!("cargo:rustc-check-cfg=cfg(dice_static)");
+    match env::var("DICE_RS_BINDING") {
+        Ok(binding) if binding == "static" => println!("cargo:rustc-cfg=dice_static"),
+        Ok(binding) if binding == "dynamic" => {}
+        Err(env::VarError::NotPresent) => {}
+        Ok(binding) => {
+            return Err(format!("invalid DICE_RS_BINDING={binding:?}; expected static or dynamic").into());
+        }
+        Err(err) => return Err(err.into()),
+    }
     Ok(())
 }
 

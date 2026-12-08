@@ -66,7 +66,8 @@ subscribe!(Chain::CaptureEvent, slot OBSERVER,
 `DICE_RS_BINDING=dynamic` (default) registers the typed trampoline in the
 declared slot using a constructor. `DICE_RS_BINDING=static` exports the
 corresponding strong Roll handler and binding marker, without registration.
-The selection applies across all crates using this dice-rs build. Dynamic
+The binding implementation is selected when dice-rs itself is compiled, so all
+crates using that build receive the same macro implementation. Dynamic
 mode requires callback-enabled slots. Static conditions are evaluated on each
 handler invocation; dynamic conditions are evaluated at registration. Static
 handlers must be safe before any constructors run. Link all needed Rust objects
