@@ -101,3 +101,67 @@ pub fn dice_event(attr: TokenStream, item: TokenStream) -> TokenStream {
         #impl_tokens
     })
 }
+
+
+/// Normalize symbolic chain and event paths for the generated Roll route
+/// macro. Keep the original expressions/types for compile-time ID checks.
+/// This accepts invisible groups introduced by forwarding expr/ty fragments
+/// through macro_rules!, unlike matching an ident in macro_rules! itself.
+#[doc(hidden)]
+#[proc_macro]
+pub fn dice_route_tokens(input: TokenStream) -> TokenStream {
+    use proc_macro2::{Delimiter, TokenTree};
+    use syn::{Type, Expr};
+
+    fn expand(input: proc_macro2::TokenStream) -> syn::Result<proc_macro2::TokenStream> {
+        let span = proc_macro2::Span::call_site();
+        let mut args = input.into_iter();
+        let mut group = || match args.next() {
+            Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis => Ok(g.stream()),
+            _ => Err(syn::Error::new(span, "expected parenthesized Roll route argument")),
+        };
+        let dispatch = group()?;
+        let chain = group()?;
+        let slot = group()?;
+        let event = group()?;
+        let handler = group()?;
+        if args.next().is_some() {
+            return Err(syn::Error::new(span, "unexpected Roll route argument"));
+        }
+
+        fn chain_name(expr: &Expr) -> Option<&syn::Ident> {
+            match expr {
+                Expr::Group(g) => chain_name(&g.expr),
+                Expr::Paren(p) => chain_name(&p.expr),
+                Expr::Path(p) if p.qself.is_none() => p.path.segments.last().map(|s| &s.ident),
+                _ => None,
+            }
+        }
+        fn event_name(ty: &Type) -> Option<&syn::Ident> {
+            match ty {
+                Type::Group(g) => event_name(&g.elem),
+                Type::Paren(p) => event_name(&p.elem),
+                Type::Path(p) if p.qself.is_none() => p.path.segments.last().map(|s| &s.ident),
+                _ => None,
+            }
+        }
+        let chain_expr: Expr = syn::parse2(chain.clone())?;
+        let event_type: Type = syn::parse2(event.clone())?;
+        let chain_ident = chain_name(&chain_expr).ok_or_else(||
+            syn::Error::new_spanned(&chain_expr, "declared Roll subscriptions need a Chain variant"))?;
+        let event_ident = event_name(&event_type).ok_or_else(||
+            syn::Error::new_spanned(&event_type, "declared Roll subscriptions need a named event type"))?;
+
+        Ok(quote! {
+            #dispatch! {
+                #slot, #chain_ident, #event_ident,
+                #chain, #event, #handler
+            }
+        })
+    }
+
+    match expand(input.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(err) => err.to_compile_error().into(),
+    }
+}

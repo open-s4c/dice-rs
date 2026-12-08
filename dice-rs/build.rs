@@ -2,179 +2,242 @@ use ar::GnuBuilder;
 use std::{
     env,
     error::Error,
-    fmt,
     fs::{self, File},
     path::Path,
     path::PathBuf,
     process::Command,
 };
-use walkdir::{DirEntry, WalkDir};
+use serde_json::Value;
 
 mod autogen;
+mod roll_subscriptions;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    autogen::generate();
-    if !env::var("CARGO_FEATURE_MANUAL_LINK").is_ok() {
-        build_dice()?;
+    configure_binding()?;
+
+    // C compilation and Rust bindgen must consume the same Roll header.
+    println!("cargo:rerun-if-env-changed=DICE_ROLL_HEADER");
+    let header = if env::var_os("CARGO_FEATURE_MANUAL_LINK").is_some() {
+        let header = PathBuf::from(env::var("DICE_ROLL_HEADER")?).canonicalize()?;
+        println!("cargo:rerun-if-changed={}", header.display());
+        header
+    } else {
+        build_dice()?
+    };
+    if !header.is_file() {
+        return Err(format!("Dice Roll header not found: {}", header.display()).into());
     }
+    autogen::generate(Some(&header));
+    roll_subscriptions::generate(&header)?;
+    build_roll_subscription_shim(&header)?;
     build_dice_plugin("shim")?;
     Ok(())
 }
 
-fn build_dice() -> Result<(), Box<dyn Error>> {
-    let manifest_dir = get_manifest_dir();
-    let dice_src = manifest_dir.join("..").join("dice");
-
-    let mut cfg = config_cmake(&dice_src);
-
-    let build_path = env::var("OUT_DIR").expect("OUT_DIR must be set by Cargo");
-    let lib_path = Path::new(&build_path).join("lib");
-    let dice_path = lib_path.join("libdice.a");
-
-    fs::create_dir_all(&lib_path)?;
-
-    let object_features = vec![
-        "dice",
-        "dice-box",
-        "dice-cxa",
-        "dice-dispatch",
-        "dice-malloc",
-        "dice-memcpy",
-        "dice-mman",
-        "dice-pthread_cond",
-        "dice-pthread_create",
-        "dice-pthread_mutex",
-        "dice-pthread_once",
-        "dice-pthread_rwlock",
-        "dice-self",
-        "dice-sem",
-        "dice-stacktrace",
-        "dice-tsan",
-    ];
-
-    // filter enabled features
-    let object_targets = object_features
-        .into_iter()
-        .filter(|feature| {
-            env::var_os("CARGO_FEATURE_".to_owned() + &*feature.to_uppercase().replace('-', "_"))
-                .is_some()
-        })
-        .map(str::to_owned)
-        .chain(
-            env::var("DICE_MODULES")
-                .unwrap_or_default()
-                .split(';')
-                .map(str::trim)
-                .filter(|module| !module.is_empty())
-                .map(|module| format!("dice-{module}")),
-        )
-        .map(|feature| feature + ".o")
-        .collect::<Vec<String>>();
-
-    // clean cmake build
-    cfg.build_target("clean").build();
-
-    // build all cmake targets and get the cmake directory if any built
-    let mut maybe_cmake_out_dir = None;
-    for target in object_targets {
-        let cmake_out_dir = cfg.build_target(&target).build();
-        assert!(
-            maybe_cmake_out_dir
-                .into_iter()
-                .all(|old_cmake_out_dir| old_cmake_out_dir == cmake_out_dir)
-        );
-        maybe_cmake_out_dir = Some(cfg.build_target(&target).build());
+/// Select the exported macro definition when compiling dice-rs, not when
+/// expanding it in a downstream crate.
+fn configure_binding() -> Result<(), Box<dyn Error>> {
+    println!("cargo:rerun-if-env-changed=DICE_RS_BINDING");
+    println!("cargo:rustc-check-cfg=cfg(dice_static)");
+    match env::var("DICE_RS_BINDING") {
+        Ok(binding) if binding == "static" => println!("cargo:rustc-cfg=dice_static"),
+        Ok(binding) if binding == "dynamic" => {}
+        Err(env::VarError::NotPresent) => {}
+        Ok(binding) => {
+            return Err(format!("invalid DICE_RS_BINDING={binding:?}; expected static or dynamic").into());
+        }
+        Err(err) => return Err(err.into()),
     }
-
-    let dependency_modules = ["tmplr"];
-
-    // find all object file paths in cmake build directory
-    let object_paths: Vec<PathBuf> = maybe_cmake_out_dir
-        .map(|dst| dst.join("build"))
-        .map(WalkDir::new)
-        .into_iter()
-        .flatten()
-        .map(|maybe_entry| maybe_entry.map(DirEntry::into_path))
-        .filter(|maybe_path| {
-            maybe_path.iter().all(|path| {
-                path.extension().into_iter().any(|ext| ext == "o")
-                    & path.file_name().into_iter().any(|filename| {
-                        filename.to_str().into_iter().any(|filename_str| {
-                            dependency_modules.iter().all(|dependency_module| {
-                                !filename_str.starts_with(dependency_module)
-                            })
-                        })
-                    })
-            })
-        })
-        .collect::<Result<_, _>>()?;
-
-    // get object file names
-    let object_file_names = object_paths
-        .iter()
-        .map(|path| {
-            path.file_name()
-                .expect(
-                    "object paths are filtered by extension which requires filename to be present",
-                )
-                .as_encoded_bytes()
-                .to_vec()
-        })
-        .collect();
-
-    // pack object files into static library
-    let dice_file = File::create(&dice_path)?;
-
-    let mut builder = GnuBuilder::new(dice_file, object_file_names);
-
-    object_paths
-        .into_iter()
-        .map(|object| builder.append_path(object))
-        .reduce(Result::and)
-        .unwrap_or(Ok(()))?;
-
-    // add symbol index
-    Command::new("ranlib").arg(&dice_path).status()?;
-
-    let output_dir = Path::new(&build_path)
-        .join("..")
-        .join("..")
-        .join("..")
-        .join("libtsano.so");
-
-    // build libtsano.o and copy it to the root output directory
-    let _ = WalkDir::new(cfg.build_target("tsano").build())
-        .into_iter()
-        .find(|maybe_entry| {
-            maybe_entry.iter().all(|entry| {
-                entry
-                    .file_name()
-                    .to_str()
-                    .into_iter()
-                    .any(|name| name == "libtsano.so" || name == "libtsano.dylib")
-            })
-        })
-        .ok_or_else(|| FileNotFoundError {
-            filename: "libtsano.so".to_string(),
-        })?
-        .map(DirEntry::into_path)
-        .map(|path| fs::copy(path, &output_dir))?;
-
-    println!("cargo:rustc-link-search={}", lib_path.display());
-    println!("cargo:rerun-if-changed={}", dice_src.display());
-
     Ok(())
 }
 
-fn config_cmake(path: &Path) -> cmake::Config {
-    let mut cfg = cmake::Config::new(path);
-    let profile = env::var("PROFILE").unwrap_or("debug".into());
-    let build_type = if profile == "release" {
+/// The C shim is compiled against the same Roll header as the runtime. It
+/// passes DICE_CONFIG_ID to the strict ABI subscription entry point, avoiding
+/// cross-configuration subscriptions from Rust.
+fn build_roll_subscription_shim(header: &Path) -> Result<(), Box<dyn Error>> {
+    let manifest_dir = get_manifest_dir();
+    let dice_src = manifest_dir.join("..").join("dice");
+    cc::Build::new()
+        .file(manifest_dir.join("roll_subscription.c"))
+        .include(header.parent().ok_or("missing Roll header directory")?)
+        .include(dice_src.join("include"))
+        .include(dice_src.join("deps").join("libvsync").join("include"))
+        .define("_GNU_SOURCE", None)
+        .flag_if_supported("-std=c11")
+        .compile("dice_roll_subscription");
+    println!("cargo:rerun-if-changed=roll_subscription.c");
+    Ok(())
+}
+
+/// Obtain the exact artifacts of a CMake target in the selected build profile.
+/// The File API index references the current codemodel, which in turn references
+/// the target's JSON file. Do not glob object files or guess object file names.
+fn cmake_artifacts(
+    build_dir: &Path,
+    target_name: &str,
+    target_type: &str,
+) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+    let reply_dir = build_dir.join(".cmake/api/v1/reply");
+    let index = fs::read_dir(&reply_dir)?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("index-") && name.ends_with(".json"))
+        })
+        .max()
+        .ok_or("CMake File API reply index not found")?;
+
+    let read_json = |path: &Path| -> Result<Value, Box<dyn Error>> {
+        Ok(serde_json::from_reader(File::open(path)?)?)
+    };
+    let index = read_json(&index)?;
+    let model_file = index["reply"]["codemodel-v2"]["jsonFile"]
+        .as_str()
+        .ok_or("CMake File API codemodel v2 reply not found")?;
+    let model = read_json(&reply_dir.join(model_file))?;
+    let config = model["configurations"]
+        .as_array()
+        .and_then(|configs| {
+            configs.iter().find(|config| config["name"].as_str() == Some(cmake_profile()))
+        })
+        .ok_or_else(|| format!("CMake configuration {} not found", cmake_profile()))?;
+    let target = config["targets"]
+        .as_array()
+        .and_then(|targets| {
+            targets.iter().find(|target| target["name"].as_str() == Some(target_name))
+        })
+        .ok_or_else(|| format!("CMake target {target_name} not found"))?;
+    let target_file = target["jsonFile"].as_str().ok_or("CMake target JSON file not found")?;
+    let target = read_json(&reply_dir.join(target_file))?;
+    if target["type"].as_str() != Some(target_type) {
+        return Err(format!("Unexpected CMake target type for {target_name}: {}", target["type"]).into());
+    }
+    let artifacts = target["artifacts"]
+        .as_array()
+        .ok_or_else(|| format!("No CMake artifacts listed for {target_name}"))?;
+
+    artifacts.iter().map(|artifact| {
+        let path = artifact["path"].as_str().ok_or("Missing CMake artifact path")?;
+        let path = build_dir.join(path);
+        if !path.is_file() {
+            return Err(format!("CMake artifact not found: {}", path.display()).into());
+        }
+        Ok(path)
+    }).collect()
+}
+
+/// Select module implementations independently of the Roll configuration.
+fn selected_modules() -> Vec<String> {
+    let mut modules = Vec::new();
+    for module in [
+        "cxa", "malloc", "memcpy", "mman", "pthread_cond", "pthread_create",
+        "pthread_mutex", "pthread_rwlock", "self", "sem", "stacktrace", "tsan",
+    ] {
+        if env::var_os(format!("CARGO_FEATURE_DICE_{}", module.to_uppercase())).is_some() {
+            modules.push(module.to_owned());
+        }
+    }
+    println!("cargo:rerun-if-env-changed=DICE_MODULES");
+    for module in env::var("DICE_MODULES").unwrap_or_default().split(';') {
+        let module = module.trim().replace('-', "_");
+        let module = module.strip_prefix("dice_").unwrap_or(&module);
+        if !module.is_empty() && !modules.iter().any(|m| m == module) {
+            modules.push(module.to_owned());
+        }
+    }
+    modules
+
+}
+
+/// Build the configured Dice core and selected module targets.
+fn build_dice() -> Result<PathBuf, Box<dyn Error>> {
+    let manifest_dir = get_manifest_dir();
+    let dice_src = manifest_dir.join("..").join("dice");
+    let out_dir = PathBuf::from(env::var("OUT_DIR")?);
+    let dice_out = out_dir.join("dice");
+    let build_root = dice_out.join("build");
+
+    // Request the codemodel before CMake configures. A dedicated native build
+    // directory keeps this query and its replies separate from the shim.
+    let query_dir = build_root.join(".cmake/api/v1/query");
+    fs::create_dir_all(&query_dir)?;
+    File::create(query_dir.join("codemodel-v2"))?;
+
+    let mut cfg = config_cmake(&dice_src)?;
+    cfg.out_dir(&dice_out);
+    let mut targets = vec!["dice-roll-core".to_owned()];
+    targets.extend(selected_modules().into_iter().map(|module| format!("dice-roll-{module}")));
+
+    // Configure the project once. The selected modules are build targets,
+    // not part of the CMake cache or the generated Roll configuration.
+    cfg.build_target(&targets[0]).build();
+    cfg.always_configure(false);
+    for target in &targets[1..] {
+        cfg.build_target(target).build();
+    }
+
+    let header = build_root.join("dice-roll-core-dice").join("dice.h");
+    if !header.is_file() {
+        return Err(format!("Dice Roll header was not generated: {}", header.display()).into());
+    }
+    let mut paths = Vec::new();
+    for target in &targets {
+        paths.extend(cmake_artifacts(&build_root, target, "OBJECT_LIBRARY")?);
+    }
+    if paths.is_empty() {
+        return Err("Dice Roll produced no runtime object files".into());
+    }
+    let lib_dir = out_dir.join("lib");
+    fs::create_dir_all(&lib_dir)?;
+    let archive = File::create(lib_dir.join("libdice.a"))?;
+    let names = paths.iter()
+        .map(|p| p.file_name().expect("object filename").as_encoded_bytes().to_vec())
+        .collect();
+    let mut ar = GnuBuilder::new(archive, names);
+    for path in paths {
+        ar.append_path(path)?;
+    }
+    drop(ar);
+    let status = Command::new("ranlib")
+        .arg(lib_dir.join("libdice.a"))
+        .status()?;
+    if !status.success() {
+        return Err("ranlib failed for the rolled Dice archive".into());
+    }
+    println!("cargo:rustc-link-search={}", lib_dir.display());
+
+    cfg.build_target("tsano").build();
+    let tsano = cmake_artifacts(&build_root, "tsano", "SHARED_LIBRARY")?
+        .into_iter()
+        .find(|path| {
+            matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("libtsano.so" | "libtsano.dylib")
+            )
+        })
+        .ok_or("Could not locate the built libtsano shared library")?;
+    fs::copy(
+        &tsano,
+        out_dir.join("..").join("..").join("..").join(tsano.file_name().ok_or("Missing tsano filename")?),
+    )?;
+    println!("cargo:rerun-if-changed={}", dice_src.display());
+    Ok(header)
+}
+
+fn cmake_profile() -> &'static str {
+    if env::var("PROFILE").as_deref() == Ok("release") {
         "Release"
     } else {
         "Debug"
-    };
-    cfg.profile(build_type);
+    }
+}
+
+fn config_cmake(path: &Path) -> Result<cmake::Config, Box<dyn Error>> {
+    let mut cfg = cmake::Config::new(path);
+    cfg.profile(cmake_profile());
 
     cfg.define("DICE_ALLOC_STRICT_ALIGN8", "ON");
 
@@ -215,34 +278,56 @@ fn config_cmake(path: &Path) -> cmake::Config {
         ("DICE_CXX_COMPILER", "CMAKE_CXX_COMPILER"),
         ("DICE_MEMPOOL_SIZE", "DICE_MEMPOOL_SIZE"),
         ("DICE_MEMSET", "DICE_MEMSET"),
-        ("DICE_EXTENSION_DIRS", "DICE_EXTENSION_DIRS"),
-        ("DICE_MAX_TYPES", "DICE_MAX_TYPES"),
+        ("DICE_MODULE_DIRS", "DICE_MODULE_DIRS"),
+        ("DICE_ROLL_CONFIG", "DICE_ROLL_CONFIG"),
+        ("DICE_ROLL_IMPORTS", "DICE_ROLL_IMPORTS"),
+        ("DICE_ROLL_IMPORT_PATHS", "DICE_ROLL_IMPORT_PATHS"),
     ];
 
-    cmake_env_vars
-        .into_iter()
-        .inspect(|(env_var, _)| println!("cargo:rerun-if-env-changed={}", env_var))
-        .flat_map(|(env_var, cmake_var)|
-            env::var(env_var).map(|env_var_val| (env_var_val, cmake_var))
-        )
-        .for_each(|(env_var_val, cmake_var)| {
-            cfg.define(cmake_var, env_var_val);
-        });
+    for (env_var, cmake_var) in cmake_env_vars {
+        println!("cargo:rerun-if-env-changed={env_var}");
+        if env_var == "DICE_ROLL_CONFIG" {
+            let config = env::var_os(env_var)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| get_manifest_dir().join("roll.dice"))
+                .canonicalize()?;
+            println!("cargo:rerun-if-changed={}", config.display());
+            cfg.define(cmake_var, config);
+        } else if let Ok(value) = env::var(env_var) {
+            cfg.define(cmake_var, value);
+        } else if matches!(env_var, "DICE_MODULE_DIRS" | "DICE_ROLL_IMPORT_PATHS" | "DICE_ROLL_IMPORTS") {
+            // Clear previous CMake cache values when an override is removed.
+            cfg.define(cmake_var, "");
+        }
+    }
 
-    env::var("DICE_EXTENSION_DIRS")
+    env::var("DICE_MODULE_DIRS")
         .unwrap_or_default()
         .split(';')
         .map(str::trim)
         .filter(|dir| !dir.is_empty())
         .for_each(|dir| println!("cargo:rerun-if-changed={}", dir));
 
-    cfg
+
+    // CMake tracks Roll's import graph during its own incremental build.
+    // Cargo must also rerun the build script when an import root changes.
+    for root in env::var("DICE_ROLL_IMPORT_PATHS").unwrap_or_default().split(';') {
+        let root = root.trim();
+        if !root.is_empty() {
+            let path = root.split_once('=').map_or(root, |(_, path)| path);
+            println!("cargo:rerun-if-changed={}", Path::new(path).display());
+        }
+    }
+
+    Ok(cfg)
 }
 
 fn build_dice_plugin(plugin_name: &str) -> Result<(), Box<dyn Error>> {
     let manifest_dir = get_manifest_dir();
     let plugin_dir = manifest_dir.join(plugin_name);
-    let mut cfg = config_cmake(&plugin_dir);
+    let mut cfg = config_cmake(&plugin_dir)?;
+    // Do not let the shim reconfigure the runtime's native build directory.
+    cfg.out_dir(PathBuf::from(env::var("OUT_DIR")?).join(plugin_name));
 
     cfg.define("LOG_PREFIX", "\"dice-rs: \"");
 
@@ -266,16 +351,3 @@ fn build_dice_plugin(plugin_name: &str) -> Result<(), Box<dyn Error>> {
 pub fn get_manifest_dir() -> PathBuf {
     PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("Cargo sets this environment variable"))
 }
-
-#[derive(Debug, Clone)]
-struct FileNotFoundError {
-    filename: String,
-}
-
-impl fmt::Display for FileNotFoundError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "file not found: {}", self.filename)
-    }
-}
-
-impl Error for FileNotFoundError {}
