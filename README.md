@@ -68,9 +68,9 @@ declared slot using a constructor. `DICE_RS_BINDING=static` exports the
 corresponding strong Roll handler and binding marker, without registration.
 The binding implementation is selected when dice-rs itself is compiled, so all
 crates using that build receive the same macro implementation. Dynamic
-mode requires callback-enabled slots. Static conditions are evaluated on each
-handler invocation; dynamic conditions are evaluated at registration. Static
-handlers must be safe before any constructors run. Link all needed Rust objects
+mode requires callback-enabled slots. Subscriptions are unconditional in both
+modes; put application-specific activation checks in the callback body.
+Static handlers must be safe before any constructors run. Link all needed Rust objects
 (e.g. whole-archive when embedding a Rust staticlib); callback-disabled slots
 additionally require a linked implementation.
 

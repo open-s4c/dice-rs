@@ -102,33 +102,27 @@ macro_rules! __dice_trampoline {
 ///
 /// Use `slot NAME` instead of a numeric priority for an exact declared Roll
 /// route. DICE_RS_BINDING selects static or dynamic binding for named slots.
-/// A static handler evaluates its activation condition at invocation; a
-/// dynamic subscriber evaluates it at registration.
+/// Subscriptions are unconditional. Any application-specific filtering
+/// belongs in the callback body.
 #[macro_export]
 macro_rules! subscribe {
     // Declared Roll slots: binding selected by dice-rs/build.rs. The
     // normalizer accepts paths even through forwarded expr/ty fragments.
-    ($chain:expr, slot $slot:ident, $cond:expr, |$e:ident: Option<&mut $t:ty>, $m:ident| $body:block) => {
+    ($chain:expr, slot $slot:ident, |$e:ident: Option<&mut $t:ty>, $m:ident| $body:block) => {
         const _: () = {
             $crate::__dice_trampoline!(__trampoline, |$e: Option<&mut $t>, $m| $body);
             $crate::dice_route_tokens!(
-                ($crate::__dice_declared_route) ($chain) ($slot) ($t) ($cond) (__trampoline)
+                ($crate::__dice_declared_route) ($chain) ($slot) ($t) (__trampoline)
             );
         };
     };
-    ($chain:expr, slot $slot:ident, |$e:ident: Option<&mut $t:ty>, $m:ident| $body:block) => {
-        $crate::subscribe!($chain, slot $slot, true, |$e: Option<&mut $t>, $m| $body);
-    };
 
     // A numeric expression retains the dynamic API, including extension slots.
-    ($chain:expr, $slot:expr, $cond:expr, |$e:ident: Option<&mut $t:ty>, $m:ident| $body:block) => {
+    ($chain:expr, $slot:expr, |$e:ident: Option<&mut $t:ty>, $m:ident| $body:block) => {
         const _: () = {
             #[allow(non_snake_case)]
             #[::ctor::ctor]
             fn __dice_subscribe_ctor() {
-                if !$cond {
-                    return;
-                }
                 use std::sync::Once;
                 static INIT: Once = Once::new();
 
@@ -138,10 +132,6 @@ macro_rules! subscribe {
             }
         };
     };
-
-    ($chain:expr, $slot:expr, |$e:ident: Option<&mut $t:ty>, $m:ident| $body:block) => {
-        $crate::subscribe!($chain, $slot, true, |$e: Option<&mut $t>, $m| $body);
-    };
 }
 
 /// Check the resolved IDs even when the route was selected by symbolic names.
@@ -150,13 +140,13 @@ macro_rules! subscribe {
 macro_rules! __dice_bind {
     ($slot:literal, $chain_id:literal, $event_id:literal,
      $symbol:literal, [$($bound:literal)?],
-     $chain:expr, $event:ty, $condition:expr, $handler:ident) => {
+     $chain:expr, $event:ty, $handler:ident) => {
         const _: () = {
             assert!(($chain as $crate::ChainId) == $chain_id);
             assert!(<$event as $crate::DiceEvent>::ID == $event_id);
         };
         $crate::__dice_bind_impl!($slot, $symbol, [$($bound)?],
-            $chain, $event, $condition, $handler);
+            $chain, $event, $handler);
     };
 }
 
@@ -167,7 +157,7 @@ macro_rules! __dice_bind {
 #[macro_export]
 macro_rules! __dice_bind_impl {
     ($slot:literal, $symbol:literal, [$($bound:literal)?],
-     $chain:expr, $event:ty, $condition:expr, $handler:ident) => {
+     $chain:expr, $event:ty, $handler:ident) => {
         #[unsafe(export_name = $symbol)]
         pub unsafe extern "C" fn __dice_linked(
             chain: $crate::Chain,
@@ -175,9 +165,6 @@ macro_rules! __dice_bind_impl {
             event: *mut core::ffi::c_void,
             md: *mut $crate::Metadata,
         ) -> $crate::DiceResult {
-            if !($condition) {
-                return $crate::DiceResult::Ok;
-            }
             unsafe { $handler(chain, ty, event, md) }
         }
 
@@ -195,12 +182,9 @@ macro_rules! __dice_bind_impl {
 #[macro_export]
 macro_rules! __dice_bind_impl {
     ($slot:literal, $symbol:literal, [$($bound:literal)?],
-     $chain:expr, $event:ty, $condition:expr, $handler:ident) => {
+     $chain:expr, $event:ty, $handler:ident) => {
         #[::ctor::ctor]
         fn __dice_register() {
-            if !($condition) {
-                return;
-            }
             let result = unsafe {
                 $crate::raw::dice_rs_subscribe(
                     $chain, <$event as $crate::DiceEvent>::ID, Some($handler), $slot,

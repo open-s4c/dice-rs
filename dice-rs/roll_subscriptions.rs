@@ -62,7 +62,7 @@ pub fn generate(header: &Path) -> Result<(), Box<dyn Error>> {
                 if !seen.insert((*slot_name, *chain_name, event_name.clone())) {
                     continue;
                 }
-                writeln!(generated, "    ({slot_name}, {chain_name}, {event_name}, $chain:expr, $event:ty, $condition:expr, $handler:ident) => {{")?;
+                writeln!(generated, "    ({slot_name}, {chain_name}, {event_name}, $chain:expr, $event:ty, $handler:ident) => {{")?;
                 // The generated macro is only a lookup table. Binding
                 // implementations are ordinary macros in src/subscription.rs.
                 let bound = if constants.get("DICE_CALLBACKS") == Some(&1) {
@@ -70,7 +70,7 @@ pub fn generate(header: &Path) -> Result<(), Box<dyn Error>> {
                 } else {
                     String::new()
                 };
-                writeln!(generated, "        $crate::__dice_bind!({slot}, {chain}, {event}, \"dice_slot_{chain}_{event}_{slot}\", [{bound}], $chain, $event, $condition, $handler);")?;
+                writeln!(generated, "        $crate::__dice_bind!({slot}, {chain}, {event}, \"dice_slot_{chain}_{event}_{slot}\", [{bound}], $chain, $event, $handler);")?;
                 generated.push_str("    };\n");
             }
         }

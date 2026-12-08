@@ -124,7 +124,6 @@ pub fn dice_route_tokens(input: TokenStream) -> TokenStream {
         let chain = group()?;
         let slot = group()?;
         let event = group()?;
-        let condition = group()?;
         let handler = group()?;
         if args.next().is_some() {
             return Err(syn::Error::new(span, "unexpected Roll route argument"));
@@ -156,7 +155,7 @@ pub fn dice_route_tokens(input: TokenStream) -> TokenStream {
         Ok(quote! {
             #dispatch! {
                 #slot, #chain_ident, #event_ident,
-                #chain, #event, #condition, #handler
+                #chain, #event, #handler
             }
         })
     }
