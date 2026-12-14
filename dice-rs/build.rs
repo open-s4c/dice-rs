@@ -1,10 +1,11 @@
 use ar::GnuBuilder;
 use std::{
+    collections::HashSet,
     env,
     error::Error,
     fs::{self, File},
-    path::Path,
-    path::PathBuf,
+    iter,
+    path::{Path, PathBuf},
     process::Command,
 };
 use serde_json::Value;
@@ -131,25 +132,29 @@ fn cmake_artifacts(
 
 /// Select module implementations independently of the Roll configuration.
 fn selected_modules() -> Vec<String> {
-    let mut modules = Vec::new();
-    for module in [
+    println!("cargo:rerun-if-env-changed=DICE_MODULES");
+    let configured = env::var("DICE_MODULES").unwrap_or_default();
+    let mut seen = HashSet::new();
+
+    let builtin = [
         "cxa", "malloc", "memcpy", "mman", "pthread_cond", "pthread_create",
         "pthread_mutex", "pthread_rwlock", "self", "sem", "stacktrace", "tsan",
-    ] {
-        if env::var_os(format!("CARGO_FEATURE_DICE_{}", module.to_uppercase())).is_some() {
-            modules.push(module.to_owned());
-        }
-    }
-    println!("cargo:rerun-if-env-changed=DICE_MODULES");
-    for module in env::var("DICE_MODULES").unwrap_or_default().split(';') {
-        let module = module.trim().replace('-', "_");
-        let module = module.strip_prefix("dice_").unwrap_or(&module);
-        if !module.is_empty() && !modules.iter().any(|m| m == module) {
-            modules.push(module.to_owned());
-        }
-    }
-    modules
+    ]
+    .into_iter()
+    .filter(|module| env::var_os(format!("CARGO_FEATURE_DICE_{}", module.to_uppercase())).is_some())
+    .map(str::to_owned);
 
+    let external = configured
+        .split(';')
+        .map(str::trim)
+        .map(|module| module.replace('-', "_"))
+        .map(|module| module.strip_prefix("dice_").unwrap_or(&module).to_owned())
+        .filter(|module| !module.is_empty());
+
+    builtin
+        .chain(external)
+        .filter(|module| seen.insert(module.clone()))
+        .collect()
 }
 
 /// Build the configured Dice core and selected module targets.
@@ -168,25 +173,29 @@ fn build_dice() -> Result<PathBuf, Box<dyn Error>> {
 
     let mut cfg = config_cmake(&dice_src)?;
     cfg.out_dir(&dice_out);
-    let mut targets = vec!["dice-roll-core".to_owned()];
-    targets.extend(selected_modules().into_iter().map(|module| format!("dice-roll-{module}")));
+    let targets: Vec<_> = iter::once("dice-roll-core".to_owned())
+        .chain(selected_modules().into_iter().map(|module| format!("dice-roll-{module}")))
+        .collect();
 
     // Configure the project once. The selected modules are build targets,
     // not part of the CMake cache or the generated Roll configuration.
     cfg.build_target(&targets[0]).build();
     cfg.always_configure(false);
-    for target in &targets[1..] {
+    targets.iter().skip(1).for_each(|target| {
         cfg.build_target(target).build();
-    }
+    });
 
     let header = build_root.join("dice-roll-core-dice").join("dice.h");
     if !header.is_file() {
         return Err(format!("Dice Roll header was not generated: {}", header.display()).into());
     }
-    let mut paths = Vec::new();
-    for target in &targets {
-        paths.extend(cmake_artifacts(&build_root, target, "OBJECT_LIBRARY")?);
-    }
+    let paths: Vec<_> = targets
+        .iter()
+        .map(|target| cmake_artifacts(&build_root, target, "OBJECT_LIBRARY"))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .flatten()
+        .collect();
     if paths.is_empty() {
         return Err("Dice Roll produced no runtime object files".into());
     }
@@ -197,9 +206,7 @@ fn build_dice() -> Result<PathBuf, Box<dyn Error>> {
         .map(|p| p.file_name().expect("object filename").as_encoded_bytes().to_vec())
         .collect();
     let mut ar = GnuBuilder::new(archive, names);
-    for path in paths {
-        ar.append_path(path)?;
-    }
+    paths.into_iter().try_for_each(|path| ar.append_path(path))?;
     drop(ar);
     let status = Command::new("ranlib")
         .arg(lib_dir.join("libdice.a"))
@@ -237,43 +244,39 @@ fn cmake_profile() -> &'static str {
 
 fn config_cmake(path: &Path) -> Result<cmake::Config, Box<dyn Error>> {
     let mut cfg = cmake::Config::new(path);
-    cfg.profile(cmake_profile());
+    cfg.profile(cmake_profile())
+        .define("DICE_ALLOC_STRICT_ALIGN8", "ON")
+        .define("CMAKE_POSITION_INDEPENDENT_CODE", "ON")
+        .define("DICE_LTO", if cfg!(feature = "lto") { "ON" } else { "OFF" })
+        .define(
+            "DICE_INTERPOSE_MEMCPY",
+            if cfg!(feature = "interpose-memcpy") { "ON" } else { "OFF" },
+        );
 
-    cfg.define("DICE_ALLOC_STRICT_ALIGN8", "ON");
+    let log_level = [
+        (cfg!(feature = "log-debug"), "DEBUG"),
+        (cfg!(feature = "log-info"), "INFO"),
+        (cfg!(feature = "log-fatal"), "FATAL"),
+    ]
+    .into_iter()
+    .find_map(|(enabled, level)| enabled.then_some(level));
 
-    cfg.define("CMAKE_POSITION_INDEPENDENT_CODE", "ON");
-
-    if cfg!(feature = "lto") {
-        cfg.define("DICE_LTO", "ON");
-    } else {
-        cfg.define("DICE_LTO", "OFF");
+    if let Some(level) = log_level {
+        cfg.define("DICE_LOG_LEVEL", level);
     }
 
-    if cfg!(feature = "interpose-memcpy") {
-        cfg.define("DICE_INTERPOSE_MEMCPY", "ON");
-    } else {
-        cfg.define("DICE_INTERPOSE_MEMCPY", "OFF");
-    }
+    let sanitizer = [
+        (cfg!(feature = "san-thread"), "thread"),
+        (cfg!(feature = "san-address"), "address"),
+        (cfg!(feature = "san-undefined"), "undefined"),
+    ]
+    .into_iter()
+    .find_map(|(enabled, sanitizer)| enabled.then_some(sanitizer))
+    .unwrap_or_default();
 
-    if cfg!(feature = "log-debug") {
-        cfg.define("DICE_LOG_LEVEL", "DEBUG");
-    } else if cfg!(feature = "log-info") {
-        cfg.define("DICE_LOG_LEVEL", "INFO");
-    } else if cfg!(feature = "log-fatal") {
-        cfg.define("DICE_LOG_LEVEL", "FATAL");
-    }
+    cfg.define("DICE_SANITIZER", sanitizer);
 
-    if cfg!(feature = "san-thread") {
-        cfg.define("DICE_SANITIZER", "thread");
-    } else if cfg!(feature = "san-address") {
-        cfg.define("DICE_SANITIZER", "address");
-    } else if cfg!(feature = "san-undefined") {
-        cfg.define("DICE_SANITIZER", "undefined");
-    } else {
-        cfg.define("DICE_SANITIZER", "");
-    }
-
-    let cmake_env_vars = vec![
+    let cmake_env_vars = [
         ("DICE_C_COMPILER", "CMAKE_C_COMPILER"),
         ("DICE_CXX_COMPILER", "CMAKE_CXX_COMPILER"),
         ("DICE_MEMPOOL_SIZE", "DICE_MEMPOOL_SIZE"),
@@ -284,40 +287,49 @@ fn config_cmake(path: &Path) -> Result<cmake::Config, Box<dyn Error>> {
         ("DICE_ROLL_IMPORT_PATHS", "DICE_ROLL_IMPORT_PATHS"),
     ];
 
-    for (env_var, cmake_var) in cmake_env_vars {
-        println!("cargo:rerun-if-env-changed={env_var}");
-        if env_var == "DICE_ROLL_CONFIG" {
-            let config = env::var_os(env_var)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| get_manifest_dir().join("roll.dice"))
-                .canonicalize()?;
-            println!("cargo:rerun-if-changed={}", config.display());
-            cfg.define(cmake_var, config);
-        } else if let Ok(value) = env::var(env_var) {
-            cfg.define(cmake_var, value);
-        } else if matches!(env_var, "DICE_MODULE_DIRS" | "DICE_ROLL_IMPORT_PATHS" | "DICE_ROLL_IMPORTS") {
-            // Clear previous CMake cache values when an override is removed.
-            cfg.define(cmake_var, "");
-        }
-    }
+    cmake_env_vars
+        .into_iter()
+        .inspect(|(var, _)| println!("cargo:rerun-if-env-changed={var}"))
+        .map(|(var, key)| (var, key, env::var_os(var)))
+        .map(|(var, key, value)| {
+            match var {
+                "DICE_ROLL_CONFIG" => value
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| get_manifest_dir().join("roll.dice"))
+                    .canonicalize()
+                    .inspect(|path| println!("cargo:rerun-if-changed={}", path.display()))
+                    .map(|path| Some(path.into_os_string())),
+                // Clear stale CMake cache entries when an override is removed.
+                "DICE_MODULE_DIRS" | "DICE_ROLL_IMPORT_PATHS" | "DICE_ROLL_IMPORTS" => {
+                    Ok(Some(value.unwrap_or_default()))
+                }
+                _ => Ok(value),
+            }
+            .map(|value| value.map(|value| (key, value)))
+        })
+        .filter_map(Result::transpose)
+        .try_for_each(|result| {
+            result.map(|(key, value)| {
+                cfg.define(key, value);
+            })
+        })?;
 
     env::var("DICE_MODULE_DIRS")
         .unwrap_or_default()
         .split(';')
         .map(str::trim)
         .filter(|dir| !dir.is_empty())
-        .for_each(|dir| println!("cargo:rerun-if-changed={}", dir));
-
+        .for_each(|dir| println!("cargo:rerun-if-changed={dir}"));
 
     // CMake tracks Roll's import graph during its own incremental build.
     // Cargo must also rerun the build script when an import root changes.
-    for root in env::var("DICE_ROLL_IMPORT_PATHS").unwrap_or_default().split(';') {
-        let root = root.trim();
-        if !root.is_empty() {
-            let path = root.split_once('=').map_or(root, |(_, path)| path);
-            println!("cargo:rerun-if-changed={}", Path::new(path).display());
-        }
-    }
+    env::var("DICE_ROLL_IMPORT_PATHS")
+        .unwrap_or_default()
+        .split(';')
+        .map(str::trim)
+        .filter(|root| !root.is_empty())
+        .map(|root| root.split_once('=').map_or(root, |(_, path)| path))
+        .for_each(|path| println!("cargo:rerun-if-changed={path}"));
 
     Ok(cfg)
 }
@@ -327,11 +339,11 @@ fn build_dice_plugin(plugin_name: &str) -> Result<(), Box<dyn Error>> {
     let plugin_dir = manifest_dir.join(plugin_name);
     let mut cfg = config_cmake(&plugin_dir)?;
     // Do not let the shim reconfigure the runtime's native build directory.
-    cfg.out_dir(PathBuf::from(env::var("OUT_DIR")?).join(plugin_name));
-
-    cfg.define("LOG_PREFIX", "\"dice-rs: \"");
-
-    let plugin_out_dir = cfg.build_target(plugin_name).build();
+    let plugin_out_dir = cfg
+        .out_dir(PathBuf::from(env::var("OUT_DIR")?).join(plugin_name))
+        .define("LOG_PREFIX", "\"dice-rs: \"")
+        .build_target(plugin_name)
+        .build();
 
     println!(
         "cargo:rustc-link-search={}",

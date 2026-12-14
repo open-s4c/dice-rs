@@ -35,46 +35,53 @@ pub fn generate(header: &Path) -> Result<(), Box<dyn Error>> {
     // aliases and marker events, rather than guessing a Rust type from an ID.
     let mut events: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
     let event_types = Regex::new(r"(?s)#\[dice_event\(raw::(EVENT_\w+)\)\].*?\bpub struct (\w+)")?;
-    for c in event_types.captures_iter(&bindings) {
-        if let Some(id) = constants.get(&c[1]) {
-            events.entry(*id).or_default().insert(c[2].to_owned());
-        }
-    }
+    event_types
+        .captures_iter(&bindings)
+        .filter_map(|c| constants.get(&c[1]).map(|id| (*id, c[2].to_owned())))
+        .for_each(|(id, name)| {
+            events.entry(id).or_default().insert(name);
+        });
 
     let mut generated = String::from("// Generated from the final Roll header.\npub mod slots {\n");
-    for (id, name) in &slots {
-        writeln!(generated, "    pub const {name}: i32 = {id};")?;
-    }
+    slots
+        .iter()
+        .try_for_each(|(id, name)| writeln!(generated, "    pub const {name}: i32 = {id};"))?;
     generated.push_str("}\n");
     generated.push_str("#[doc(hidden)]\n#[macro_export]\nmacro_rules! __dice_declared_route {\n");
     let routes = Regex::new(r"(?m)^#define dice_subscribes_(\d+)_(\d+)_(\d+) 1\s*$")?;
+    let callbacks = constants.get("DICE_CALLBACKS") == Some(&1);
+    let routes = routes
+        .captures_iter(&source)
+        .map(|c| Ok((c[1].parse::<u32>()?, c[2].parse::<u32>()?, c[3].parse::<u32>()?)))
+        .collect::<Result<Vec<_>, std::num::ParseIntError>>()?;
+
     let mut seen = BTreeSet::new();
-    for c in routes.captures_iter(&source) {
-        let chain: u32 = c[1].parse()?;
-        let event: u32 = c[2].parse()?;
-        let slot: u32 = c[3].parse()?;
-        // Rust's typed subscriptions are exact-event subscriptions. A wildcard
-        // static handler needs a different, untyped API.
-        if let (Some(chain_name), Some(event_names), Some(slot_name)) =
-            (chains.get(&chain), events.get(&event), slots.get(&slot))
-        {
-            for event_name in event_names {
-                if !seen.insert((*slot_name, *chain_name, event_name.clone())) {
-                    continue;
-                }
-                writeln!(generated, "    ({slot_name}, {chain_name}, {event_name}, $chain:expr, $event:ty, $handler:ident) => {{")?;
-                // The generated macro is only a lookup table. Binding
-                // implementations are ordinary macros in src/subscription.rs.
-                let bound = if constants.get("DICE_CALLBACKS") == Some(&1) {
-                    format!("\"dice_bound_{chain}_{event}_{slot}\"")
-                } else {
-                    String::new()
-                };
-                writeln!(generated, "        $crate::__dice_bind!({slot}, {chain}, {event}, \"dice_slot_{chain}_{event}_{slot}\", [{bound}], $chain, $event, $handler);")?;
-                generated.push_str("    };\n");
-            }
-        }
-    }
+    routes
+        .into_iter()
+        // Typed subscriptions match exact routes, not untyped wildcards.
+        .filter_map(|(chain, event, slot)| {
+            Some((chain, event, slot, *chains.get(&chain)?, events.get(&event)?, *slots.get(&slot)?))
+        })
+        .flat_map(|(chain, event, slot, chain_name, event_names, slot_name)| {
+            event_names.iter().map(move |event_name| {
+                (chain, event, slot, chain_name, event_name, slot_name)
+            })
+        })
+        .filter(|(_, _, _, chain_name, event_name, slot_name)| {
+            seen.insert((*slot_name, *chain_name, *event_name))
+        })
+        .try_for_each(|(chain, event, slot, chain_name, event_name, slot_name)| {
+            let bound = callbacks
+                .then(|| format!("\"dice_bound_{chain}_{event}_{slot}\""))
+                .unwrap_or_default();
+
+            // The generated macro is only a lookup table; the binding
+            // implementations live in src/subscription.rs.
+            writeln!(
+                generated,
+                "    ({slot_name}, {chain_name}, {event_name}, $chain:expr, $event:ty, $handler:ident) => {{\n        $crate::__dice_bind!({slot}, {chain}, {event}, \"dice_slot_{chain}_{event}_{slot}\", [{bound}], $chain, $event, $handler);\n    }};"
+            )
+        })?;
     generated.push_str(r#"    ($slot:ident, $chain:ident, $event:ident, $($rest:tt)*) => {
         compile_error!(concat!("undeclared Roll subscription: ", stringify!($slot), " / ", stringify!($chain), " / ", stringify!($event)));
     };

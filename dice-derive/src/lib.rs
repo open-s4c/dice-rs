@@ -160,8 +160,7 @@ pub fn dice_route_tokens(input: TokenStream) -> TokenStream {
         })
     }
 
-    match expand(input.into()) {
-        Ok(tokens) => tokens.into(),
-        Err(err) => err.to_compile_error().into(),
-    }
+    expand(input.into())
+        .unwrap_or_else(|err| err.to_compile_error())
+        .into()
 }

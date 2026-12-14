@@ -366,13 +366,8 @@ pub mod raw {{
 /// `std::env::split_paths`, because the exact same value is also passed to
 /// Dice's CMake configuration.
 fn extension_dirs() -> Vec<PathBuf> {
-    let Some(value) =
-        env::var_os("DICE_MODULE_DIRS")
-    else {
-        return Vec::new();
-    };
-
-    value
+    env::var_os("DICE_MODULE_DIRS")
+        .unwrap_or_default()
         .to_string_lossy()
         .split(';')
         .map(str::trim)
@@ -399,56 +394,28 @@ pub fn create_single_header(
     out: &Path,
     roll_header: Option<&Path>,
 ) {
-    let mut paths = Vec::new();
-
-    for dir in event_dirs {
-        let entries =
-            fs::read_dir(dir)
-                .unwrap_or_else(|error| {
-                    panic!(
-                        "Failed to read events directory {}: {}",
-                        dir.display(),
-                        error,
-                    )
-                });
-
-        for entry in entries {
-            let path =
-                entry
-                    .expect(
-                        "Failed to read event directory entry",
-                    )
-                    .path();
-
-            if path
-                .extension()
-                .is_some_and(|ext| ext == "h")
-            {
-                paths.push(path);
-            }
-        }
-    }
+    let mut paths: Vec<_> = event_dirs
+        .iter()
+        .flat_map(|dir| {
+            fs::read_dir(dir).unwrap_or_else(|error| {
+                panic!("Failed to read events directory {}: {}", dir.display(), error)
+            })
+        })
+        .map(|entry| entry.expect("Failed to read event directory entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "h"))
+        .collect();
 
     paths.sort();
     paths.dedup();
 
-    let mut wrapper_content =
-        String::from(
-            "// Auto-generated wrapper\n",
-        );
-    if let Some(header) = roll_header {
-        writeln!(wrapper_content, "#include \"{}\"", header.display())
-            .expect("Writing to String works");
-    }
-
-    for path in paths {
-        writeln!(
-            wrapper_content,
-            "#include \"{}\"",
-            path.display(),
-        )
-            .expect("Writing to String works");
-    }
+    let mut wrapper_content = String::from("// Auto-generated wrapper\n");
+    roll_header
+        .into_iter()
+        .chain(paths.iter().map(PathBuf::as_path))
+        .for_each(|path| {
+            writeln!(wrapper_content, "#include \"{}\"", path.display())
+                .expect("Writing to String works")
+        });
 
     fs::write(
         out,
@@ -482,17 +449,11 @@ pub fn generate(roll_header: Option<&Path>) {
         );
     }
 
-    let mut event_dirs =
-        vec![dice_events];
-
     // The generated Roll header includes Dice's pubsub/logging interfaces,
     // which depend on the vendored libvsync headers.
     let vsync_include = manifest_dir
         .join("..").join("dice").join("deps")
         .join("libvsync").join("include");
-    let mut include_dirs =
-        vec![dice_include, vsync_include];
-
     // Add externally owned Dice extensions.
     //
     // Each extension is expected to have the same public-header layout used
@@ -507,37 +468,34 @@ pub fn generate(roll_header: Option<&Path>) {
     //             epoll.h
     //             ...
     //
-    for extension_dir in extension_dirs() {
-        if !extension_dir.exists() {
-            panic!(
+    // Extensions without event headers are still usable by CMake. Preserve
+    // search precedence by deduplicating in first-seen order.
+    let (extension_events, extension_includes): (Vec<_>, Vec<_>) = extension_dirs()
+        .into_iter()
+        .inspect(|dir| {
+            assert!(
+                dir.exists(),
                 "DICE_MODULE_DIRS contains a directory that does not exist: {}",
-                extension_dir.display(),
-            );
-        }
+                dir.display(),
+            )
+        })
+        .map(|dir| dir.join("include"))
+        .map(|dir| (dir.join("dice").join("events"), dir))
+        .filter(|(events, _)| events.exists())
+        .unzip();
 
-        let include_dir =
-            extension_dir.join("include");
+    let mut seen_events = HashSet::new();
+    let event_dirs: Vec<_> = std::iter::once(dice_events)
+        .chain(extension_events)
+        .filter(|dir| seen_events.insert(dir.clone()))
+        .collect();
 
-        let events_dir =
-            include_dir
-                .join("dice")
-                .join("events");
-
-        // Not every possible Dice extension necessarily needs to define
-        // events. Such extensions should still be usable by CMake, so an
-        // absent events directory is not an error here.
-        if !events_dir.exists() {
-            continue;
-        }
-
-        if !event_dirs.contains(&events_dir) {
-            event_dirs.push(events_dir);
-        }
-
-        if !include_dirs.contains(&include_dir) {
-            include_dirs.push(include_dir);
-        }
-    }
+    let mut seen_includes = HashSet::new();
+    let include_dirs: Vec<_> = [dice_include, vsync_include]
+        .into_iter()
+        .chain(extension_includes)
+        .filter(|dir| seen_includes.insert(dir.clone()))
+        .collect();
 
     let out_path =
         PathBuf::from(
@@ -554,7 +512,7 @@ pub fn generate(roll_header: Option<&Path>) {
         roll_header,
     );
 
-    let mut builder =
+    let bindings =
         bindgen::Builder::default()
             .header(
                 wrapper_path
@@ -572,25 +530,10 @@ pub fn generate(roll_header: Option<&Path>) {
             )
             .ctypes_prefix("libc")
             .layout_tests(true)
-            .derive_debug(true);
-
-    // Make both built-in Dice headers and extension headers visible to clang.
-    for include_dir in &include_dirs {
-        builder =
-            builder.clang_arg(
-                format!(
-                    "-I{}",
-                    include_dir.display(),
-                ),
-            );
-    }
-
-    let bindings =
-        builder
+            .derive_debug(true)
+            .clang_args(include_dirs.iter().map(|dir| format!("-I{}", dir.display())))
             .generate()
-            .expect(
-                "Unable to generate bindings",
-            );
+            .expect("Unable to generate bindings");
 
     let output =
         transform_bindings(
@@ -616,10 +559,7 @@ pub fn generate(roll_header: Option<&Path>) {
     );
 
     // Re-run whenever event headers change.
-    for event_dir in &event_dirs {
-        println!(
-            "cargo:rerun-if-changed={}",
-            event_dir.display(),
-        );
-    }
+    event_dirs
+        .iter()
+        .for_each(|dir| println!("cargo:rerun-if-changed={}", dir.display()));
 }
