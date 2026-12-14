@@ -1,10 +1,8 @@
 use ar::GnuBuilder;
 use std::{
-    collections::HashSet,
     env,
     error::Error,
     fs::{self, File},
-    iter,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -77,18 +75,23 @@ fn cmake_artifacts(
     build_dir: &Path,
     target_name: &str,
     target_type: &str,
-) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+    mut visit: impl FnMut(PathBuf),
+) -> Result<(), Box<dyn Error>> {
     let reply_dir = build_dir.join(".cmake/api/v1/reply");
     let index = fs::read_dir(&reply_dir)?
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
+        .try_fold(None, |latest: Option<PathBuf>, entry| {
+            let path = entry?.path();
+            let is_index = path.file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("index-") && name.ends_with(".json"))
-        })
-        .max()
+                .is_some_and(|name| name.starts_with("index-") && name.ends_with(".json"));
+            Ok::<_, std::io::Error>(
+                if is_index && latest.as_ref().is_none_or(|current| &path > current) {
+                    Some(path)
+                } else {
+                    latest
+                },
+            )
+        })?
         .ok_or("CMake File API reply index not found")?;
 
     let read_json = |path: &Path| -> Result<Value, Box<dyn Error>> {
@@ -120,41 +123,50 @@ fn cmake_artifacts(
         .as_array()
         .ok_or_else(|| format!("No CMake artifacts listed for {target_name}"))?;
 
-    artifacts.iter().map(|artifact| {
+    artifacts.iter().try_for_each(|artifact| {
         let path = artifact["path"].as_str().ok_or("Missing CMake artifact path")?;
         let path = build_dir.join(path);
         if !path.is_file() {
             return Err(format!("CMake artifact not found: {}", path.display()).into());
         }
-        Ok(path)
-    }).collect()
+        visit(path);
+        Ok(())
+    })
 }
 
-/// Select module implementations independently of the Roll configuration.
-fn selected_modules() -> Vec<String> {
+/// Select build targets independently of the Roll configuration.
+fn selected_targets() -> Vec<String> {
+    const PREFIX: &str = "dice-roll-";
+
     println!("cargo:rerun-if-env-changed=DICE_MODULES");
     let configured = env::var("DICE_MODULES").unwrap_or_default();
-    let mut seen = HashSet::new();
 
     let builtin = [
         "cxa", "malloc", "memcpy", "mman", "pthread_cond", "pthread_create",
         "pthread_mutex", "pthread_rwlock", "self", "sem", "stacktrace", "tsan",
     ]
     .into_iter()
-    .filter(|module| env::var_os(format!("CARGO_FEATURE_DICE_{}", module.to_uppercase())).is_some())
-    .map(str::to_owned);
+    .filter(|module| env::var_os(format!("CARGO_FEATURE_DICE_{}", module.to_uppercase())).is_some());
 
     let external = configured
         .split(';')
         .map(str::trim)
-        .map(|module| module.replace('-', "_"))
-        .map(|module| module.strip_prefix("dice_").unwrap_or(&module).to_owned())
+        .map(|module| module.strip_prefix("dice_").or_else(|| module.strip_prefix("dice-")).unwrap_or(module))
         .filter(|module| !module.is_empty());
 
     builtin
         .chain(external)
-        .filter(|module| seen.insert(module.clone()))
-        .collect()
+        .fold(vec!["dice-roll-core".to_owned()], |mut targets, module| {
+            let normalized = || module.chars().map(|c| if c == '-' { '_' } else { c });
+            if !targets[1..].iter().any(|target| target[PREFIX.len()..].chars().eq(normalized())) {
+                // Allocate only the final target name, after deduplication.
+                let mut target = String::with_capacity(PREFIX.len() + module.len());
+                target.push_str(PREFIX);
+                target.extend(normalized());
+                targets.push(target);
+            }
+            targets
+        })
 }
 
 /// Build the configured Dice core and selected module targets.
@@ -173,9 +185,7 @@ fn build_dice() -> Result<PathBuf, Box<dyn Error>> {
 
     let mut cfg = config_cmake(&dice_src)?;
     cfg.out_dir(&dice_out);
-    let targets: Vec<_> = iter::once("dice-roll-core".to_owned())
-        .chain(selected_modules().into_iter().map(|module| format!("dice-roll-{module}")))
-        .collect();
+    let targets = selected_targets();
 
     // Configure the project once. The selected modules are build targets,
     // not part of the CMake cache or the generated Roll configuration.
@@ -189,13 +199,10 @@ fn build_dice() -> Result<PathBuf, Box<dyn Error>> {
     if !header.is_file() {
         return Err(format!("Dice Roll header was not generated: {}", header.display()).into());
     }
-    let paths: Vec<_> = targets
-        .iter()
-        .map(|target| cmake_artifacts(&build_root, target, "OBJECT_LIBRARY"))
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .flatten()
-        .collect();
+    let mut paths = Vec::new();
+    targets.iter().try_for_each(|target| {
+        cmake_artifacts(&build_root, target, "OBJECT_LIBRARY", |path| paths.push(path))
+    })?;
     if paths.is_empty() {
         return Err("Dice Roll produced no runtime object files".into());
     }
@@ -217,15 +224,16 @@ fn build_dice() -> Result<PathBuf, Box<dyn Error>> {
     println!("cargo:rustc-link-search={}", lib_dir.display());
 
     cfg.build_target("tsano").build();
-    let tsano = cmake_artifacts(&build_root, "tsano", "SHARED_LIBRARY")?
-        .into_iter()
-        .find(|path| {
-            matches!(
-                path.file_name().and_then(|name| name.to_str()),
-                Some("libtsano.so" | "libtsano.dylib")
-            )
-        })
-        .ok_or("Could not locate the built libtsano shared library")?;
+    let mut tsano = None;
+    cmake_artifacts(&build_root, "tsano", "SHARED_LIBRARY", |path| {
+        if tsano.is_none() && matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("libtsano.so" | "libtsano.dylib")
+        ) {
+            tsano = Some(path);
+        }
+    })?;
+    let tsano = tsano.ok_or("Could not locate the built libtsano shared library")?;
     fs::copy(
         &tsano,
         out_dir.join("..").join("..").join("..").join(tsano.file_name().ok_or("Missing tsano filename")?),

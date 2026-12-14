@@ -365,15 +365,11 @@ pub mod raw {{
 /// We deliberately use CMake-list semantics here rather than
 /// `std::env::split_paths`, because the exact same value is also passed to
 /// Dice's CMake configuration.
-fn extension_dirs() -> Vec<PathBuf> {
-    env::var_os("DICE_MODULE_DIRS")
-        .unwrap_or_default()
-        .to_string_lossy()
-        .split(';')
+fn extension_dirs(value: &str) -> impl Iterator<Item = &Path> {
+    value.split(';')
         .map(str::trim)
         .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .collect()
+        .map(Path::new)
 }
 
 /// Aggregates all .h files from all event directories into a single
@@ -470,8 +466,8 @@ pub fn generate(roll_header: Option<&Path>) {
     //
     // Extensions without event headers are still usable by CMake. Preserve
     // search precedence by deduplicating in first-seen order.
-    let (extension_events, extension_includes): (Vec<_>, Vec<_>) = extension_dirs()
-        .into_iter()
+    let extensions = env::var_os("DICE_MODULE_DIRS").unwrap_or_default();
+    let (event_dirs, include_dirs) = extension_dirs(&extensions.to_string_lossy())
         .inspect(|dir| {
             assert!(
                 dir.exists(),
@@ -482,20 +478,18 @@ pub fn generate(roll_header: Option<&Path>) {
         .map(|dir| dir.join("include"))
         .map(|dir| (dir.join("dice").join("events"), dir))
         .filter(|(events, _)| events.exists())
-        .unzip();
-
-    let mut seen_events = HashSet::new();
-    let event_dirs: Vec<_> = std::iter::once(dice_events)
-        .chain(extension_events)
-        .filter(|dir| seen_events.insert(dir.clone()))
-        .collect();
-
-    let mut seen_includes = HashSet::new();
-    let include_dirs: Vec<_> = [dice_include, vsync_include]
-        .into_iter()
-        .chain(extension_includes)
-        .filter(|dir| seen_includes.insert(dir.clone()))
-        .collect();
+        .fold(
+            (vec![dice_events], vec![dice_include, vsync_include]),
+            |(mut event_dirs, mut include_dirs), (events, include)| {
+                if !event_dirs.contains(&events) {
+                    event_dirs.push(events);
+                }
+                if !include_dirs.contains(&include) {
+                    include_dirs.push(include);
+                }
+                (event_dirs, include_dirs)
+            },
+        );
 
     let out_path =
         PathBuf::from(
