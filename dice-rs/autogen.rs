@@ -519,6 +519,7 @@ pub fn generate(roll_header: Option<&Path>) {
             )
             .allowlist_type(".*_event")
             .allowlist_var("(EVENT|CHAIN)_.*")
+            .allowlist_var("DICE_CONFIG_ID")
             .formatter(
                 Formatter::Rustfmt,
             )

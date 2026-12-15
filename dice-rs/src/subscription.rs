@@ -62,7 +62,7 @@ macro_rules! subscribe_scoped {
         assert!($prio > 4, "Priority must be greater than 4 (1-4 are reserved for dice internals)");
         $crate::__dice_trampoline!(__trampoline, |$e: Option<&mut $t>, $m| $body);
         unsafe {
-            $crate::raw::dice_rs_subscribe(
+            $crate::raw::ps_subscribe(
                 $chain, <$t as $crate::DiceEvent>::ID, Some(__trampoline), $prio,
             )
         }
@@ -186,7 +186,7 @@ macro_rules! __dice_bind_impl {
         #[::ctor::ctor]
         fn __dice_register() {
             let result = unsafe {
-                $crate::raw::dice_rs_subscribe(
+                $crate::raw::ps_subscribe(
                     $chain, <$event as $crate::DiceEvent>::ID, Some($handler), $slot,
                 )
             };
