@@ -50,7 +50,7 @@ impl ParseCallbacks for GeneratorCallbacks {
         name: &str,
         _value: i64,
     ) -> Option<IntKind> {
-        if name.starts_with("EVENT_") {
+        if name.starts_with("EVENT_") || name.starts_with("CHAIN_") {
             self.known_constants
                 .borrow_mut()
                 .insert(name.to_string());
@@ -148,7 +148,7 @@ fn special_event_payload(
 /// Post-processes bindgen output:
 ///
 /// - moves layout tests to the bottom
-/// - moves EVENT_* constants into `raw`
+/// - moves EVENT_* and CHAIN_* constants into `raw`
 /// - gives EVENT_* constants TypeId type
 /// - renames *_event structs
 /// - attaches DiceEvent implementations
@@ -162,7 +162,7 @@ fn transform_bindings(src: &str) -> String {
     //
     // pub const EVENT_FOO: u32 = 1;
     let const_re = Regex::new(
-        r"(?m)^\s*pub\s+const\s+(?<fullname>EVENT_(?<name>\w+))\s*:.*?=\s*(?<value>.*?)\s*;\s*$",
+        r"(?m)^\s*pub\s+const\s+(?<fullname>(?<kind>EVENT|CHAIN)_(?<name>\w+))\s*:.*?=\s*(?<value>.*?)\s*;\s*$",
     )
         .expect("create valid regex");
 
@@ -211,16 +211,20 @@ fn transform_bindings(src: &str) -> String {
 
                 let value =
                     &caps["value"];
+                let kind = &caps["kind"];
 
-                found_constants.push((
-                    full_name.to_string(),
-                    base_name.to_string(),
-                ));
+                if kind == "EVENT" {
+                    found_constants.push((
+                        full_name.to_string(),
+                        base_name.to_string(),
+                    ));
+                }
 
                 writeln!(
                     raw_body,
-                    "    pub const {}: TypeId = {};",
+                    "    pub const {}: {} = {};",
                     full_name,
+                    if kind == "EVENT" { "TypeId" } else { "ChainId" },
                     value,
                 )
                     .expect("Writing to String works");
@@ -333,7 +337,7 @@ use dice_derive::dice_event;
 
 /// Raw event constants from Dice and Dice extensions.
 pub mod raw {{
-    use crate::TypeId;
+    use crate::{{TypeId, ChainId}};
 {}}}
 
 {}
@@ -351,30 +355,21 @@ pub mod raw {{
     )
 }
 
-/// Parse DICE_EXTENSION_DIRS.
+/// Parse DICE_MODULE_DIRS.
 ///
 /// Dice defines this as a CMake list, so multiple directories are separated
 /// using ';':
 ///
-///     DICE_EXTENSION_DIRS=/path/to/ext1;/path/to/ext2
+///     DICE_MODULE_DIRS=/path/to/ext1;/path/to/ext2
 ///
 /// We deliberately use CMake-list semantics here rather than
 /// `std::env::split_paths`, because the exact same value is also passed to
 /// Dice's CMake configuration.
-fn extension_dirs() -> Vec<PathBuf> {
-    let Some(value) =
-        env::var_os("DICE_EXTENSION_DIRS")
-    else {
-        return Vec::new();
-    };
-
-    value
-        .to_string_lossy()
-        .split(';')
+fn extension_dirs(value: &str) -> impl Iterator<Item = &Path> {
+    value.split(';')
         .map(str::trim)
         .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .collect()
+        .map(Path::new)
 }
 
 /// Aggregates all .h files from all event directories into a single
@@ -393,53 +388,30 @@ fn extension_dirs() -> Vec<PathBuf> {
 pub fn create_single_header(
     event_dirs: &[PathBuf],
     out: &Path,
+    roll_header: Option<&Path>,
 ) {
-    let mut paths = Vec::new();
-
-    for dir in event_dirs {
-        let entries =
-            fs::read_dir(dir)
-                .unwrap_or_else(|error| {
-                    panic!(
-                        "Failed to read events directory {}: {}",
-                        dir.display(),
-                        error,
-                    )
-                });
-
-        for entry in entries {
-            let path =
-                entry
-                    .expect(
-                        "Failed to read event directory entry",
-                    )
-                    .path();
-
-            if path
-                .extension()
-                .is_some_and(|ext| ext == "h")
-            {
-                paths.push(path);
-            }
-        }
-    }
+    let mut paths: Vec<_> = event_dirs
+        .iter()
+        .flat_map(|dir| {
+            fs::read_dir(dir).unwrap_or_else(|error| {
+                panic!("Failed to read events directory {}: {}", dir.display(), error)
+            })
+        })
+        .map(|entry| entry.expect("Failed to read event directory entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "h"))
+        .collect();
 
     paths.sort();
     paths.dedup();
 
-    let mut wrapper_content =
-        String::from(
-            "// Auto-generated wrapper\n",
-        );
-
-    for path in paths {
-        writeln!(
-            wrapper_content,
-            "#include \"{}\"",
-            path.display(),
-        )
-            .expect("Writing to String works");
-    }
+    let mut wrapper_content = String::from("// Auto-generated wrapper\n");
+    roll_header
+        .into_iter()
+        .chain(paths.iter().map(PathBuf::as_path))
+        .for_each(|path| {
+            writeln!(wrapper_content, "#include \"{}\"", path.display())
+                .expect("Writing to String works")
+        });
 
     fs::write(
         out,
@@ -450,7 +422,7 @@ pub fn create_single_header(
         );
 }
 
-pub fn generate() {
+pub fn generate(roll_header: Option<&Path>) {
     let manifest_dir =
         get_manifest_dir();
 
@@ -473,12 +445,11 @@ pub fn generate() {
         );
     }
 
-    let mut event_dirs =
-        vec![dice_events];
-
-    let mut include_dirs =
-        vec![dice_include];
-
+    // The generated Roll header includes Dice's pubsub/logging interfaces,
+    // which depend on the vendored libvsync headers.
+    let vsync_include = manifest_dir
+        .join("..").join("dice").join("deps")
+        .join("libvsync").join("include");
     // Add externally owned Dice extensions.
     //
     // Each extension is expected to have the same public-header layout used
@@ -493,37 +464,32 @@ pub fn generate() {
     //             epoll.h
     //             ...
     //
-    for extension_dir in extension_dirs() {
-        if !extension_dir.exists() {
-            panic!(
-                "DICE_EXTENSION_DIRS contains a directory that does not exist: {}",
-                extension_dir.display(),
-            );
-        }
-
-        let include_dir =
-            extension_dir.join("include");
-
-        let events_dir =
-            include_dir
-                .join("dice")
-                .join("events");
-
-        // Not every possible Dice extension necessarily needs to define
-        // events. Such extensions should still be usable by CMake, so an
-        // absent events directory is not an error here.
-        if !events_dir.exists() {
-            continue;
-        }
-
-        if !event_dirs.contains(&events_dir) {
-            event_dirs.push(events_dir);
-        }
-
-        if !include_dirs.contains(&include_dir) {
-            include_dirs.push(include_dir);
-        }
-    }
+    // Extensions without event headers are still usable by CMake. Preserve
+    // search precedence by deduplicating in first-seen order.
+    let extensions = env::var_os("DICE_MODULE_DIRS").unwrap_or_default();
+    let (event_dirs, include_dirs) = extension_dirs(&extensions.to_string_lossy())
+        .inspect(|dir| {
+            assert!(
+                dir.exists(),
+                "DICE_MODULE_DIRS contains a directory that does not exist: {}",
+                dir.display(),
+            )
+        })
+        .map(|dir| dir.join("include"))
+        .map(|dir| (dir.join("dice").join("events"), dir))
+        .filter(|(events, _)| events.exists())
+        .fold(
+            (vec![dice_events], vec![dice_include, vsync_include]),
+            |(mut event_dirs, mut include_dirs), (events, include)| {
+                if !event_dirs.contains(&events) {
+                    event_dirs.push(events);
+                }
+                if !include_dirs.contains(&include) {
+                    include_dirs.push(include);
+                }
+                (event_dirs, include_dirs)
+            },
+        );
 
     let out_path =
         PathBuf::from(
@@ -537,9 +503,10 @@ pub fn generate() {
     create_single_header(
         &event_dirs,
         &wrapper_path,
+        roll_header,
     );
 
-    let mut builder =
+    let bindings =
         bindgen::Builder::default()
             .header(
                 wrapper_path
@@ -551,31 +518,17 @@ pub fn generate() {
                 ),
             )
             .allowlist_type(".*_event")
-            .allowlist_var("EVENT_.*")
+            .allowlist_var("(EVENT|CHAIN)_.*")
+            .allowlist_var("DICE_CONFIG_ID")
             .formatter(
                 Formatter::Rustfmt,
             )
             .ctypes_prefix("libc")
             .layout_tests(true)
-            .derive_debug(true);
-
-    // Make both built-in Dice headers and extension headers visible to clang.
-    for include_dir in &include_dirs {
-        builder =
-            builder.clang_arg(
-                format!(
-                    "-I{}",
-                    include_dir.display(),
-                ),
-            );
-    }
-
-    let bindings =
-        builder
+            .derive_debug(true)
+            .clang_args(include_dirs.iter().map(|dir| format!("-I{}", dir.display())))
             .generate()
-            .expect(
-                "Unable to generate bindings",
-            );
+            .expect("Unable to generate bindings");
 
     let output =
         transform_bindings(
@@ -597,14 +550,11 @@ pub fn generate() {
 
     // Re-run whenever the extension configuration changes.
     println!(
-        "cargo:rerun-if-env-changed=DICE_EXTENSION_DIRS"
+        "cargo:rerun-if-env-changed=DICE_MODULE_DIRS"
     );
 
     // Re-run whenever event headers change.
-    for event_dir in &event_dirs {
-        println!(
-            "cargo:rerun-if-changed={}",
-            event_dir.display(),
-        );
-    }
+    event_dirs
+        .iter()
+        .for_each(|dir| println!("cargo:rerun-if-changed={}", dir.display()));
 }

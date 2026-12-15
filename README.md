@@ -44,3 +44,40 @@ tests atomic operations and thread shedules while keeping the result stable
 gcc -std=c11 -O1 -g -pthread -fsanitize=thread tests/atomic_stable.c -o tests/atomic_stable
 ```
 
+
+
+### Declared Roll subscriptions
+
+Declare the slot and exact routes in your Roll configuration, for example:
+
+```scheme
+(module observer
+  (after (dice self))
+  (subscribes (CHAIN_CAPTURE_EVENT EVENT_SELF_INIT)))
+```
+
+Use the generated slot name (without the `SLOT_` prefix):
+
+```rust
+subscribe!(Chain::CaptureEvent, slot OBSERVER,
+    |_event: Option<&mut SelfInitEvent>, _meta| { DiceResult::Ok });
+```
+
+`DICE_RS_BINDING=dynamic` (default) registers the typed trampoline in the
+declared slot using a constructor. `DICE_RS_BINDING=static` exports the
+corresponding strong Roll handler and binding marker, without registration.
+The binding implementation is selected when dice-rs itself is compiled, so all
+crates using that build receive the same macro implementation. Dynamic
+mode requires callback-enabled slots. Subscriptions are unconditional in both
+modes; put application-specific activation checks in the callback body.
+Static handlers must be safe before any constructors run. Link all needed Rust objects
+(e.g. whole-archive when embedding a Rust staticlib); callback-disabled slots
+additionally require a linked implementation.
+
+Named slots and event paths must identify exact declared routes. The generated
+macro checks their numeric IDs against the types. Existing numeric priority
+subscriptions and `subscribe_scoped!` remain dynamic, including extension
+callbacks; extensions run after the generated dispatch sequence. Static binding
+does not make such callbacks available before their registration.
+
+Use one consistent final Roll configuration for the runtime and all Rust crates.

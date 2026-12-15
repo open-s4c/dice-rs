@@ -22,6 +22,12 @@ pub mod events {
     include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
 
+mod subscription;
+pub use subscription::slots;
+
+#[doc(hidden)]
+pub use dice_derive::dice_route_tokens;
+
 // TODO: consider using newtype pattern for ChainId, TypeId and DiceThreadId
 
 /// Identifier of a dice callback chain.
@@ -44,12 +50,12 @@ pub type DiceThreadId = u64;
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Chain {
-    InterceptEvent = 1,
-    InterceptBefore = 2,
-    InterceptAfter = 3,
-    CaptureEvent = 4,
-    CaptureBefore = 5,
-    CaptureAfter = 6,
+    InterceptEvent = events::raw::CHAIN_INTERCEPT_EVENT,
+    InterceptBefore = events::raw::CHAIN_INTERCEPT_BEFORE,
+    InterceptAfter = events::raw::CHAIN_INTERCEPT_AFTER,
+    CaptureEvent = events::raw::CHAIN_CAPTURE_EVENT,
+    CaptureBefore = events::raw::CHAIN_CAPTURE_BEFORE,
+    CaptureAfter = events::raw::CHAIN_CAPTURE_AFTER,
 }
 
 /// Result codes returned from dice callbacks.
@@ -60,8 +66,7 @@ pub enum Chain {
 pub enum DiceResult {
     Ok = 0,
     StopChain = 1,
-    DropEvent = 2,
-    HandlerOff = 3,
+    HandlerOff = 2,
     Invalid = -1,
     Error = -2,
 }
@@ -508,148 +513,6 @@ pub mod thread {
             static $name: TlsKey<$ty> = TlsKey::new();
         };
     }
-}
-
-/// Create a callback and subscribe it to a dice event chain.
-///
-/// This macro provides a safe way to register Rust callbacks with dice's C pubsub system.
-/// It handles the FFI boundary, type safety, and lifetime management automatically.
-///
-/// # Syntax
-///
-/// ```ignore
-/// subscribe_scoped!(chain, priority, |event: &EventType, metadata| {
-///     // callback body
-///     DiceResult::Ok
-/// });
-/// ```
-///
-/// # Safety Mechanism
-///
-/// The macro uses a **guard pattern** to enforce safety at compile time. The guard is a
-/// type annotation that the callback body must satisfy:
-///
-/// ```ignore
-/// let _guard: fn(&$t, &mut Metadata) -> DiceResult = |$e, $m| $body;
-/// ```
-///
-/// This provides two critical guarantees:
-///
-/// 1. **No variable capture**: A `fn` pointer cannot capture local variables from the
-///    enclosing scope. Closures that capture variables cannot coerce to `fn` pointers,
-///    causing a compile-time error. This prevents use-after-free bugs if the callback
-///    were to outlive captured data.
-///
-/// 2. **Correct types and lifetimes**: The body must use exactly `&$t` and `&mut Metadata`
-///    with their natural (inferred) lifetimes. Without this guard, one could shadow these
-///    bindings with incorrect types or artificially extended lifetimes (e.g., transmuting
-///    to `&'static mut Metadata`), which would be undefined behavior.
-///
-/// The guard itself is never executed at runtime - it exists solely to trigger compile-time
-/// type checking.
-///
-/// # Panics
-///
-/// Panics if `priority <= 4`. Priorities 1-4 are reserved for dice-internal use.
-///
-/// # Example
-///
-/// ```ignore
-/// use dice_rs::{subscribe_scoped, Chain, DiceResult, events::MallocEvent};
-///
-/// let result = subscribe_scoped!(Chain::CaptureAfter, 10, |ev: &MallocEvent, _mt| {
-///     println!("malloc({}) = {:?}", ev.size, ev.ret);
-///     DiceResult::Ok
-/// });
-/// ```
-#[macro_export]
-macro_rules! subscribe_scoped {
-    ($chain:expr, $prio:expr, |$e:ident: Option<&mut $t:ty>, $m:ident| $body:block) => {{
-        // GUARD: This type annotation enforces compile-time safety:
-        // - Prevents variable capture: fn pointers cannot capture locals, preventing use-after-free
-        // - Enforces correct types/lifetimes: body must use exact types, preventing lifetime extension
-        // The guard is never executed - it only triggers compile-time type checking.
-        let _guard: fn(Option<&mut $t>, &mut $crate::Metadata) -> $crate::DiceResult =
-            |mut $e: Option<&mut $t>, $m: &mut $crate::Metadata| $body;
-
-        // Priorities 1-4 are reserved for dice internals
-        assert!($prio > 4, "Priority must be greater than 4 (1-4 are reserved for dice internals)");
-
-        extern "C" fn __trampoline(
-            chain: $crate::Chain,
-            _ty: $crate::TypeId,
-            event: *mut core::ffi::c_void,
-            md: *mut $crate::Metadata,
-        ) -> $crate::DiceResult {
-            /* SAFETY: DiceEvent::from_raw preconditions (from trait definition):
-             * - ptr valid/aligned or null with fallback: dice guarantees valid event ptr or null
-             * - data valid for lifetime: dice guarantees event valid for callback duration
-             * - no mutable refs exist: dice provides immutable event data to callbacks
-             * - no concurrent writes: callback executes synchronously, dice doesn't modify during
-             */
-            let maybe_ev_ref = unsafe { <$t as $crate::DiceEvent>::from_raw(event as *mut ()) };
-
-            let __chain = chain;
-
-            let mut $e: Option<&mut $t> = maybe_ev_ref;
-            /* SAFETY: creating &mut Metadata from raw pointer:
-             * - not dangling: dice guarantees md valid for callback duration
-             * - aligned: dice provides properly aligned Metadata pointer
-             * - no data race: callback executes on single thread
-             * - no aliasing: Metadata unique per callback (see Metadata invariants)
-             * - initialized: dice initializes Metadata before invoking callback
-             */
-            let Some($m) = (unsafe { md.as_mut() }) else {
-                return $crate::DiceResult::Invalid;
-            };
-
-            $body
-        }
-
-        /* SAFETY: raw::ps_subscribe preconditions (from raw.rs):
-         * - chain must be valid Chain: $chain is type-checked as Chain enum by Rust
-         * - ty must be valid event type ID: comes from DiceEvent::ID trait implementation
-         * - cb must not unwind: __trampoline is extern "C" and does not panic
-         * - prio > 4: enforced by assert above
-         */
-        unsafe {
-            $crate::raw::ps_subscribe(
-                $chain,
-                <$t as $crate::DiceEvent>::ID,
-                Some(__trampoline),
-                $prio,
-            )
-        }
-    }};
-}
-
-/// Create a callback and subscribe it to dice.
-/// this is a convenience macro over `subscribe_scoped` which allows usage in global scope
-/// and subscribes at startup of the program using a startup constructors.
-/// `Once` ensures this only happens once, even in multithreaded applications.
-#[macro_export]
-macro_rules! subscribe {
-    ($chain:expr, $slot:expr, $cond:expr, |$e:ident: Option<&mut $t:ty>, $m:ident| $body:block) => {
-        const _: () = {
-            #[allow(non_snake_case)]
-            #[::ctor::ctor]
-            fn __dice_subscribe_ctor() {
-                if !$cond {
-                    return;
-                }
-                use std::sync::Once;
-                static INIT: Once = Once::new();
-
-                INIT.call_once(|| {
-                    let _ = $crate::subscribe_scoped!($chain, $slot, |$e: Option<&mut $t>, $m| $body);
-                });
-            }
-        };
-    };
-
-    ($chain:expr, $slot:expr, |$e:ident: Option<&mut $t:ty>, $m:ident| $body:block) => {
-        $crate::subscribe!($chain, $slot, true, |$e: Option<&mut $t>, $m| $body);
-    };
 }
 
 /// Helper to initialize logging

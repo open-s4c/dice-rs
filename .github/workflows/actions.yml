@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - mutable-events-roll
     tags:
       - '**'
   pull_request:
@@ -32,6 +33,69 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Build
         run: cargo test
+      - name: Test declared Roll subscriptions in both binding modes
+        if: ${{ github.event_name != 'repository_dispatch' }}
+        run: |
+          export DICE_ROLL_CONFIG="$PWD/dice-rs/tests/roll_subscriptions.dice"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/dice-subscription-binding"
+          for binding in dynamic static dynamic; do
+            DICE_RS_BINDING="$binding" cargo test -p dice-rs --features roll-subscription-test --test roll_subscriptions
+            # A change in the binding policy must not change the route mapping.
+            find "$CARGO_TARGET_DIR/debug/build" -path '*/out/roll_subscriptions.rs' -exec sha256sum {} + \
+              | awk '{print $1}' | sort -u > "$RUNNER_TEMP/roll-route-hashes"
+            test "$(wc -l < "$RUNNER_TEMP/roll-route-hashes")" -eq 1
+            if [ ! -f "$RUNNER_TEMP/roll-route-hash" ]; then
+              cp "$RUNNER_TEMP/roll-route-hashes" "$RUNNER_TEMP/roll-route-hash"
+            fi
+            cmp "$RUNNER_TEMP/roll-route-hash" "$RUNNER_TEMP/roll-route-hashes"
+          done
+      - name: Test additional Roll imports
+        if: ${{ github.event_name != 'repository_dispatch' }}
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/dice-import-selection"
+          export DICE_ROLL_CONFIG="$RUNNER_TEMP/dice-base.dice"
+          printf '(import (dice self))\n' > "$DICE_ROLL_CONFIG"
+          export DICE_ROLL_IMPORTS='mman'
+          DICE_MODULES='mman' cargo build -p dice-rs --release --features dice-self
+          header=$(find "$CARGO_TARGET_DIR/release/build" -path '*/out/dice/build/dice-roll-core-dice/dice.h' -print)
+          test -f "$header"
+          grep -E '^#define SLOT_DICE_MMAN ' "$header"
+          unset DICE_ROLL_IMPORTS
+          DICE_MODULES='' cargo build -p dice-rs --release --features dice-self
+          if grep -E '^#define SLOT_DICE_MMAN ' "$header"; then
+            echo "Removed Roll import is still present"
+            exit 1
+          fi
+          DICE_ROLL_IMPORTS='dice/mman' DICE_MODULES='mman' cargo build -p dice-rs --release --features dice-self
+          grep -E '^#define SLOT_DICE_MMAN ' "$header"
+      - name: Test incremental module selection
+        if: ${{ github.event_name != 'repository_dispatch' }}
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/dice-module-selection"
+          DICE_MODULES='mman;self;dice-mman' cargo build -p dice-rs --release --features dice-self
+          archive=$(find "$CARGO_TARGET_DIR/release/build" -path '*/out/lib/libdice.a' -print)
+          test -f "$archive"
+          native_build="$(dirname "$(dirname "$archive")")/dice/build"
+          core_object=$(find "$native_build/CMakeFiles/dice-roll-core.dir" -name pubsub.c.o -print)
+          test -f "$core_object"
+          core_timestamp=$(stat -c '%y' "$core_object")
+          if find "$native_build" -path '*/CMakeFiles/dice-roll-malloc.dir/*.o' -print | grep -q .; then
+            echo "Unselected malloc target was compiled"
+            exit 1
+          fi
+          nm --defined-only "$archive" > /tmp/dice-symbols
+          grep -E ' [Tt] mmap$' /tmp/dice-symbols
+          DICE_MODULES='' cargo build -p dice-rs --release --features dice-self
+          test "$(stat -c '%y' "$core_object")" = "$core_timestamp"
+          nm --defined-only "$archive" > /tmp/dice-symbols
+          if grep -E ' [Tt] mmap$' /tmp/dice-symbols; then
+            echo "Deselected mman module is still in the archive"
+            exit 1
+          fi
+          DICE_MODULES='mman' cargo build -p dice-rs --release --features dice-self
+          test "$(stat -c '%y' "$core_object")" = "$core_timestamp"
+          nm --defined-only "$archive" > /tmp/dice-symbols
+          grep -E ' [Tt] mmap$' /tmp/dice-symbols
       - name: Publish results to Dice
         if: ${{ always() && github.event_name == 'repository_dispatch' }}
         uses: ./dice

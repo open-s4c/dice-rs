@@ -18,8 +18,8 @@
 //! - `libdice` (static) - core pubsub and mempool functionality
 //! - `libshim` (static) - logging bridge for Rust integration
 
-use crate::{Chain, DiceResult, Metadata, TypeId};
-use libc::c_void;
+use crate::{Chain, DiceResult, Metadata, TypeId, events::DICE_CONFIG_ID};
+use libc::{c_char, c_void};
 
 /// Function pointer type for dice pubsub callbacks.
 ///
@@ -43,27 +43,42 @@ pub type PsCallbackF =
         md: *mut Metadata,
     ) -> DiceResult;
 
+/// Subscribe a callback to a dice event chain using the generated Roll ABI.
+///
+/// Registers `cb` for `ty` on `chain`. Subscribers run in slot order
+/// (lower `prio` values first). Dice checks the configuration ID against
+/// the linked runtime before registering the callback.
+///
+/// # Safety
+///
+/// - `chain` must be a valid [`Chain`] variant.
+/// - `ty` must be a valid event type ID recognized by Dice.
+/// - `cb` must correctly handle the payload type and must not unwind
+///   across the FFI boundary.
+/// - `prio` must identify a permitted subscription slot.
+///
+/// Returns 0 on success, non-zero on failure.
+#[inline]
+pub unsafe extern "C" fn ps_subscribe(
+    chain: Chain,
+    ty: TypeId,
+    cb: Option<PsCallbackF>,
+    prio: i32,
+) -> i32 {
+    // Bindgen emits the NUL-terminated string from the same Roll header
+    // that supplies our event and chain IDs.
+    unsafe { dice_subscribe_abi(DICE_CONFIG_ID.as_ptr().cast(), chain, ty, cb, prio) }
+}
+
 #[cfg_attr(not(feature = "manual-link"), link(name = "dice", kind = "static"))]
 unsafe extern "C" {
-    /// Subscribe a callback to a dice event chain.
-    ///
-    /// Registers `cb` to be called whenever an event of type `ty` is published
-    /// on `chain`. Multiple callbacks can be registered for the same event type;
-    /// they are called in priority order (lower `prio` values first).
-    ///
-    /// # Safety
-    ///
-    /// - `chain` must be a valid [`Chain`] variant
-    /// - `ty` must be a valid event type ID recognized by dice
-    /// - `cb`, if `Some`, must be a valid function pointer that:
-    ///   - Does not unwind (is `extern "C"` safe)
-    ///   - Correctly handles the event pointer based on the event type
-    /// - `prio` should be > 4 to avoid conflicting with dice-internal priorities
-    ///
-    /// # Returns
-    ///
-    /// Returns 0 on success, non-zero on failure.
-    pub fn ps_subscribe(chain: Chain, ty: TypeId, cb: Option<PsCallbackF>, prio: i32) -> i32;
+    fn dice_subscribe_abi(
+        configuration: *const c_char,
+        chain: Chain,
+        ty: TypeId,
+        cb: Option<PsCallbackF>,
+        slot: i32,
+    ) -> i32;
 
     /// Publish an event to a dice chain.
     ///
